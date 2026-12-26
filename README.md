@@ -51,17 +51,17 @@ error: index [3] di luar batas — array ini isinya 3 elemen (index valid: 0..2,
 
 ## Pasang
 
-Biner untuk Linux, macOS, Windows, dan Termux ada di [Releases](https://github.com/Kodok-Kejepit/jrg/releases). Di Linux,
+Biner untuk Linux, macOS, Windows, dan Termux ada di [Releases](https://github.com/Olsyren/jrg/releases). Di Linux,
 macOS, dan Termux:
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/Kodok-Kejepit/jrg/main/rilis/pasang.sh | sh
+curl -fsSL https://raw.githubusercontent.com/Olsyren/jrg/main/rilis/pasang.sh | sh
 ```
 
 Atau bangun sendiri (butuh [Rust](https://rustup.rs); di Termux: `pkg install rust`):
 
 ```sh
-git clone https://github.com/Kodok-Kejepit/jrg
+git clone https://github.com/Olsyren/jrg
 cd jrg
 cargo build --release      # di HP atau mesin kecil: cargo build --release -j 1
 ```
