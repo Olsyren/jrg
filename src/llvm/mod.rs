@@ -5,6 +5,8 @@ pub mod mangle;
 pub mod sema;
 pub mod codegen;
 mod codegen_fungsi;
+mod codegen_simd;
+mod codegen_f128;
 mod codegen_desk;
 mod codegen_gabung;
 mod codegen_stmt;
@@ -36,6 +38,7 @@ pub mod codegen_dict;
 pub mod codegen_tunda;
 
 /// Fungsi sebagai nilai: `%JrgFn = { ptr kode, ptr lingkungan }`.
+mod codegen_diam;
 pub mod codegen_fnval;
 
 /// Closure: tangkapan sebagai kotak bersama di heap.
@@ -58,15 +61,20 @@ pub mod infer_bentrok;
 /// Error backend ini, dengan lokasinya — lihat berkasnya untuk alasan
 /// kenapa penandanya diurai alih-alih tipenya diganti.
 pub mod galat;
+pub(crate) mod debug;
+mod debug_jenis;
 pub mod situs;
 mod terjemah;
 mod codegen_bagi;
 mod codegen_arena;
+mod codegen_arena_penjaga;
 pub use situs::isi_situs;
+pub use debug::isi_debug;
 pub mod modul;
 pub mod generik;
 mod codegen_tumbuh;
 mod isi_pasti;
+mod nama_lokal;
 pub mod codegen_asli;
 mod codegen_statis;
 mod codegen_sambung;
@@ -84,6 +92,17 @@ pub static PAKAI_JEMBATAN: std::sync::atomic::AtomicBool = std::sync::atomic::At
 /// Jembatan yang cuma CADANGAN saat jalan (mis. `json::stringify` atas wadah berisi `any` yang ternyata memuat struct):
 /// tetap ditautkan di biner biasa, tapi tidak membuat kernel `--bebas` menolak programnya.
 pub static JEMBATAN_CADANGAN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Pustaka jembatan ikut ditautkan biner biasa (bukan `--bebas`): SATU jawaban untuk penaut dan tabel terjemah.
+/// Pustaka jembatan mengekspor `jrg_jembatan_terjemah_<SIDIK>` milik `jrgc` ini (`terjemah::SIDIK`)?
+fn punya_sidik(lib: &Path) -> bool {
+    let nama = format!("jrg_jembatan_terjemah_{:016x}", terjemah::SIDIK);
+    std::fs::read(lib).is_ok_and(|isi| isi.windows(nama.len()).any(|w| w == nama.as_bytes()))
+}
+
+pub(crate) fn jembatan_ditautkan() -> bool {
+    PAKAI_JEMBATAN.load(std::sync::atomic::Ordering::Relaxed) || JEMBATAN_CADANGAN.load(std::sync::atomic::Ordering::Relaxed)
+}
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -110,6 +129,41 @@ pub fn generate_ir_with_options(
 
 /// `generate_ir_with_options`, dengan direktori tempat `import` dicari (Fase MODUL-LLVM).
 pub fn generate_ir_dgn_jalur(
+    file: &ParsedFile,
+    options: CodegenOptions,
+    jalur: &[std::path::PathBuf],
+) -> Result<String, Vec<String>> {
+    // Dugaan penjaga arena yang meleset: hasilnya dibuang, diulang dengan kotak tangkapan yang diboyong (#1601), lalu dengan
+    // aturan ketat (#1597) kalau itu pun tidak bisa.
+    use codegen_arena_penjaga::Ragam;
+    codegen_arena_penjaga::mulai_penjaga(Ragam::Duga);
+    let r = generate_ir_ragam_jawa(file, options, jalur);
+    if !codegen_arena_penjaga::duga_meleset() { return r; }
+    if codegen_arena_penjaga::sel_bisa() {
+        codegen_arena_penjaga::mulai_penjaga(Ragam::Sel);
+        let r = generate_ir_ragam_jawa(file, options, jalur);
+        if !codegen_arena_penjaga::duga_meleset() { return r; }
+    }
+    codegen_arena_penjaga::mulai_penjaga(Ragam::Ketat);
+    generate_ir_ragam_jawa(file, options, jalur)
+}
+
+fn generate_ir_ragam_jawa(
+    file: &ParsedFile,
+    options: CodegenOptions,
+    jalur: &[std::path::PathBuf],
+) -> Result<String, Vec<String>> {
+    // Registri `jawa::` bertag diputuskan per program: putaran bulat yang memintanya diulang sekali (#1384).
+    codegen_jawa::mulai_mode(false);
+    let r = generate_ir_inti(file, options, jalur);
+    if !codegen_jawa::perlu_bertag() { return r; }
+    codegen_jawa::mulai_mode(true);
+    let r = generate_ir_inti(file, options, jalur);
+    codegen_jawa::mulai_mode(false);
+    r
+}
+
+fn generate_ir_inti(
     file: &ParsedFile,
     options: CodegenOptions,
     jalur: &[std::path::PathBuf],
@@ -147,10 +201,13 @@ pub fn generate_ir_dgn_jalur(
     cg.unit_lapis = unit.iter().position(|u| u.nama == modul::NAMA_LAPIS);
     // Dibaca dari bentuk AST unit milik program (bukan lapis): murah, dan cuma menentukan
     // apakah `main` memanggil penunggu goroutine di ujungnya.
+    let mut lindung = false;
     cg.berkonkurensi = unit.iter().filter(|u| u.nama != modul::NAMA_LAPIS).any(|u| {
         let teks = format!("{:?}", u.file.items);
+        lindung |= teks.contains("\"tangkap\"") || teks.contains("\"__uji_jalan\"");
         ["Spawn(", "\"Future\"", "\"Task\""].iter().any(|k| teks.contains(k))
     });
+    codegen_arena_penjaga::pasang_sel_ko(cg.berkonkurensi || lindung);
     cg.register_all_struct_enum_layouts();
     if !cg.errors.is_empty() {
         return Err(cg.errors.clone());
@@ -181,6 +238,7 @@ pub fn generate_ir_dgn_jalur(
     cg.enqueue_fn("main", &main_decl, TypeSubst::new(), "main".to_string(), None);
     cg.drain_worklist();
     cg.rakit_desk();
+    cg.perbesar_enum_layouts();
 
     if !cg.errors.is_empty() {
         let mut errs = cg.errors.clone();
@@ -282,6 +340,8 @@ pub struct NativeCompileOptions {
     pub fast_math: bool,
     pub gc_sections: bool,
     pub strip: bool,
+    /// `-g`: info debug tidak dibuang penaut.
+    pub debug: bool,
     pub lto: LtoMode,
     pub linker: LinkerMode,
     pub pgo: PgoMode,
@@ -290,15 +350,17 @@ pub struct NativeCompileOptions {
 impl Default for NativeCompileOptions {
     fn default() -> Self {
         Self {
-            opt_level: 2,
+            // N5: -O3 bawaan — waktu kompilasi sama dengan -O2 (diukur), `match_dispatch` −16 %.
+            opt_level: 3,
             target: None,
             native_cpu: false,
             aggressive: false,
             fast_math: false,
             gc_sections: true,
             strip: false,
+            debug: false,
             lto: LtoMode::Off,
-            linker: LinkerMode::System,
+            linker: LinkerMode::AutoLld,
             pgo: PgoMode::Off,
         }
     }
@@ -420,7 +482,7 @@ fn find_llvm_opt(clang: &Path) -> Result<PathBuf, String> {
     Err("tidak menemukan LLVM `opt`; set JRGC_LLVM_OPT atau install paket tools LLVM yang versinya cocok dengan clang".to_string())
 }
 
-fn find_lld(clang: &Path) -> Option<PathBuf> {
+fn find_lld(clang: &Path, sasaran: TargetLinkerFlavor) -> Option<PathBuf> {
     if let Ok(p) = std::env::var("JRGC_LLD") {
         if !p.is_empty() {
             let path = PathBuf::from(p);
@@ -429,6 +491,8 @@ fn find_lld(clang: &Path) -> Option<PathBuf> {
             }
         }
     }
+    // `ld.lld` cuma menaut ELF: di macOS dan Windows penaut bawaan clang yang dipakai (#1610).
+    if sasaran != TargetLinkerFlavor::Elf { return None; }
     if let Some(parent) = clang.parent() {
         let sibling = parent.join("ld.lld");
         if sibling.is_file() {
@@ -458,7 +522,21 @@ fn find_lld(clang: &Path) -> Option<PathBuf> {
             }
         }
     }
-    None
+    lld_rust()
+}
+
+/// lld bawaan toolchain Rust (`rust-lld` lewat pembungkus `gcc-ld/ld.lld`) — backend ini sudah butuh toolchain Rust untuk
+/// runtime-nya. N4: lld memangkas seksi kalimat gabungan per kalimat; `ld` GNU menyimpan semuanya (call_recursion 138 → 104 KB).
+fn lld_rust() -> Option<PathBuf> {
+    static JALUR: std::sync::OnceLock<Option<PathBuf>> = std::sync::OnceLock::new();
+    JALUR.get_or_init(|| {
+        let keluar = |args: &[&str]| Command::new("rustc").args(args).output().ok()
+            .filter(|o| o.status.success()).map(|o| String::from_utf8_lossy(&o.stdout).to_string());
+        let akar = keluar(&["--print", "sysroot"])?;
+        let host = keluar(&["-vV"])?.lines().find_map(|l| l.strip_prefix("host: ").map(str::to_string))?;
+        let p = PathBuf::from(akar.trim()).join("lib/rustlib").join(host).join("bin/gcc-ld/ld.lld");
+        p.is_file().then_some(p)
+    }).clone()
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -467,6 +545,9 @@ enum TargetLinkerFlavor {
     Darwin,
     Msvc,
 }
+
+/// Benar kalau binernya ELF (Linux, Android).
+pub fn sasaran_elf(target: Option<&str>) -> bool { target_linker_flavor(target) == TargetLinkerFlavor::Elf }
 
 fn target_linker_flavor(target: Option<&str>) -> TargetLinkerFlavor {
     match target {
@@ -540,7 +621,9 @@ pub fn ensure_runtime(verbose: bool, target: Option<&str>) -> Result<PathBuf, St
         }
         let mut kini = SystemTime::UNIX_EPOCH;
         terbaru(&dir.join("src"), &mut kini);
-        kini > lib_mtime || [manifest.clone(), dir.join("Cargo.lock")].iter().any(|input| {
+        // Crate `inti` (`../inti`) ikut dikompilasi ke runtime: suntingannya juga membuat pustakanya basi.
+        terbaru(&dir.join("..").join("inti").join("src"), &mut kini);
+        kini > lib_mtime || [manifest.clone(), dir.join("Cargo.lock"), dir.join("..").join("inti").join("Cargo.toml")].iter().any(|input| {
             std::fs::metadata(input)
                 .and_then(|m| m.modified())
                 .unwrap_or(SystemTime::now())
@@ -554,7 +637,7 @@ pub fn ensure_runtime(verbose: bool, target: Option<&str>) -> Result<PathBuf, St
         if let Some(triple) = target {
             cmd.arg("--target").arg(triple);
         }
-        let out = crate::putar::jalankan(cmd.current_dir(&dir), "membangun runtime jrgrt (sekali, di-cache)")
+        let out = crate::putar::jalankan(cmd.current_dir(&dir), crate::terjemah::pilih("membangun runtime jrgrt (sekali, di-cache)", "building the jrgrt runtime (once, cached)"))
             .map_err(|e| format!("gagal menjalankan `cargo build` untuk runtime: {}", e))?;
         if !out.status.success() {
             return Err(format!(
@@ -609,7 +692,8 @@ pub fn ensure_jembatan_untuk(verbose: bool, sasaran: Option<(&str, &Path, &Path)
         for e in isi.flatten() {
             let p = e.path();
             if p.is_dir() { terbaru(&p, kini); continue; }
-            if p.extension().map_or(false, |x| x == "rs") {
+            // `.c` juga: C pecahan masuk crate `jrgc` lewat `build.rs` (P4.2b), jadi basi kalau cuma C-nya berubah.
+            if p.extension().is_some_and(|x| x == "rs" || x == "c") {
                 if let Ok(t) = e.metadata().and_then(|m| m.modified()) { if t > *kini { *kini = t; } }
             }
         }
@@ -620,7 +704,12 @@ pub fn ensure_jembatan_untuk(verbose: bool, sasaran: Option<(&str, &Path, &Path)
             let mut kini = SystemTime::UNIX_EPOCH;
             terbaru(&dir.join("src"), &mut kini);
             terbaru(&dir.parent().unwrap_or(&dir).join("src"), &mut kini);
-            kini > t
+            terbaru(&dir.parent().unwrap_or(&dir).join("inti/src"), &mut kini);
+            if let Ok(b) = std::fs::metadata(dir.parent().unwrap_or(&dir).join("build.rs")).and_then(|m| m.modified()) {
+                if b > kini { kini = b; }
+            }
+            // Sidik terjemah lain (stempel waktu disentuh, berkas dipulihkan) = penaut menolak; bangun ulang saja.
+            kini > t || !punya_sidik(&lib)
         }
     };
     if perlu {
@@ -635,7 +724,7 @@ pub fn ensure_jembatan_untuk(verbose: bool, sasaran: Option<(&str, &Path, &Path)
                 .env(format!("CC_{}", t.replace('-', "_")), penaut)
                 .env(format!("AR_{}", t.replace('-', "_")), ar);
         }
-        let out = crate::putar::jalankan(&mut cmd, "membangun jembatan builtin (sekali, di-cache)")
+        let out = crate::putar::jalankan(&mut cmd, crate::terjemah::pilih("membangun jembatan builtin (sekali, di-cache)", "building the builtin bridge (once, cached)"))
             .map_err(|e| format!("gagal menjalankan `cargo build` untuk jembatan: {}", e))?;
         if !out.status.success() {
             return Err(format!("gagal membangun jembatan builtin:\n{}", String::from_utf8_lossy(&out.stderr)));
@@ -656,6 +745,8 @@ pub fn compile_ir_to_native(
 ) -> Result<PathBuf, String> {
     options.validate()?;
     let clang = find_clang()?;
+    let tahap_clang = format!("{} -O{}", crate::terjemah::pilih("optimasi + kode mesin, clang", "optimization + codegen, clang"), options.opt_level);
+    crate::putar::rencana(&tahap_clang);
     let runtime_lib = ensure_runtime(verbose, options.target.as_deref())?;
 
     if let Some(parent) = output.parent() {
@@ -703,17 +794,21 @@ pub fn compile_ir_to_native(
     let linker_flavor = target_linker_flavor(options.target.as_deref());
     let lld = match options.linker {
         LinkerMode::System => None,
-        LinkerMode::AutoLld => find_lld(&clang),
-        LinkerMode::RequireLld => Some(find_lld(&clang).ok_or_else(|| {
+        LinkerMode::AutoLld => find_lld(&clang, linker_flavor),
+        LinkerMode::RequireLld => Some(find_lld(&clang, linker_flavor).ok_or_else(|| {
             "linker lld diminta tetapi tidak ditemukan; install lld atau set JRGC_LLD ke path `ld.lld`".to_string()
         })?),
     };
     let mut cmd = Command::new(&clang);
     // Berkas C (primitif + penjaga stack) DI DEPAN arsip runtime: ia memanggil `jrg_panic`, dan
     // penaut cuma menarik anggota arsip untuk simbol yang sudah diminta di sebelah kirinya.
-    let jaga = tulis_jaga_stack()?;
+    // R4a: objek C runtime dari tembolok kalau bisa; selain itu sumbernya ikut dikompilasi di sini.
+    let (jaga, jaga_sementara) = match objek_c_runtime(&clang, &bendera_c_runtime(&opt_flag, options), verbose) {
+        Some(o) => (o, false),
+        None => (tulis_jaga_stack()?, true),
+    };
     cmd.arg(&clang_input).arg(&jaga).arg(&runtime_lib).arg(&opt_flag);
-    if PAKAI_JEMBATAN.load(std::sync::atomic::Ordering::Relaxed) || JEMBATAN_CADANGAN.load(std::sync::atomic::Ordering::Relaxed) {
+    if jembatan_ditautkan() {
         let lib = ensure_jembatan(verbose)?;
         let dir = lib.parent().map(|d| d.display().to_string()).unwrap_or_default();
         cmd.arg(&lib).arg(format!("-Wl,-rpath,{}", dir));
@@ -738,7 +833,23 @@ pub fn compile_ir_to_native(
     match options.lto {
         LtoMode::Off => {}
         LtoMode::Thin => {
+            // Tembolok ThinLTO (R4b): build ulang program yang sama tidak mengoptimalkan ulang modul C runtime.
             cmd.arg("-flto=thin");
+            if let Ok(d) = crate::host::dir_pribadi("thinlto") {
+                let kebijakan = "cache_size_bytes=1g:prune_after=336h";
+                match (linker_flavor, lld.is_some()) {
+                    (TargetLinkerFlavor::Elf, true) => {
+                        cmd.arg(format!("-Wl,--thinlto-cache-dir={}", d.display()))
+                            .arg(format!("-Wl,--thinlto-cache-policy={}", kebijakan));
+                    }
+                    (TargetLinkerFlavor::Elf, false) => {
+                        cmd.arg(format!("-Wl,-plugin-opt,cache-dir={}", d.display()))
+                            .arg(format!("-Wl,-plugin-opt,cache-policy={}", kebijakan));
+                    }
+                    (TargetLinkerFlavor::Darwin, _) => { cmd.arg(format!("-Wl,-cache_path_lto,{}", d.display())); }
+                    (TargetLinkerFlavor::Msvc, _) => {}
+                }
+            }
         }
         LtoMode::Full => {
             cmd.arg("-flto");
@@ -764,7 +875,9 @@ pub fn compile_ir_to_native(
     if linker_flavor == TargetLinkerFlavor::Elf {
         cmd.arg("-Wl,--as-needed");
         if lld.is_some() {
-            cmd.arg("-Wl,--icf=all");
+            // `safe`: fungsi yang alamatnya dibandingkan tidak digabung — `all` bisa menyatukan dua penunjuk fungsi C
+            // runtime yang dibandingkan, dan sejak N4 lld jadi bawaan.
+            cmd.arg("-Wl,--icf=safe");
         }
     }
     if let PgoMode::Generate(path) = &options.pgo {
@@ -777,13 +890,20 @@ pub fn compile_ir_to_native(
                 cmd.arg("-s");
             }
         }
+    } else if linker_flavor == TargetLinkerFlavor::Elf && options.pgo == PgoMode::Off && !options.debug {
+        // N4: info debug pustaka runtime Rust (±300 KB dari 440 KB biner bawaan) tidak dipakai apa pun — lokasi galat dari
+        // tabel situs sendiri, runtime `panic = abort`; simbol tetap ada untuk `perf`/`gdb`.
+        cmd.arg("-Wl,--strip-debug");
     }
+    // Sidik isi biner di halaman pertamanya: `jrgi mati` mencocokkan core dengan binernya lewat itu.
+    if options.debug && linker_flavor == TargetLinkerFlavor::Elf { cmd.arg("-Wl,--build-id"); }
     match linker_flavor {
         TargetLinkerFlavor::Elf => {
             cmd.arg("-lm").arg("-pthread").arg("-ldl");
         }
         TargetLinkerFlavor::Darwin => {
             cmd.arg("-lm").arg("-pthread");
+            for s in SIMBOL_LEMAH { cmd.arg(format!("-Wl,-U,_{}", s)); }
         }
         TargetLinkerFlavor::Msvc => {}
     }
@@ -792,9 +912,11 @@ pub fn compile_ir_to_native(
     if verbose {
         eprintln!("[jrgc] {} {}", clang.display(), format_cmd_args(&cmd));
     }
-    let out = cmd.output().map_err(|e| format!("gagal menjalankan clang ({}): {}", clang.display(), e));
-    let _ = std::fs::remove_file(&jaga);
-    if let Some(d) = jaga.parent() { let _ = std::fs::remove_dir(d); }
+    let out = crate::putar::jalankan_diam(&mut cmd, &tahap_clang).map_err(|e| format!("gagal menjalankan clang ({}): {}", clang.display(), e));
+    if jaga_sementara {
+        let _ = std::fs::remove_file(&jaga);
+        if let Some(d) = jaga.parent() { let _ = std::fs::remove_dir(d); }
+    }
     let out = out?;
     if !out.status.success() {
         return Err(format!(
@@ -809,6 +931,55 @@ pub fn compile_ir_to_native(
     Ok(output.to_path_buf())
 }
 
+/// Bendera clang yang mengubah KODE C runtime — bagian kunci tembolok `objek_c_runtime`; `None` = jangan ditembolok.
+fn bendera_c_runtime(opt_flag: &str, options: &NativeCompileOptions) -> Option<Vec<String>> {
+    if !matches!(options.pgo, PgoMode::Off) { return None; }
+    let mut b = vec![opt_flag.to_string()];
+    if let Some(t) = &options.target { b.push("-target".into()); b.push(t.clone()); }
+    if options.native_cpu { b.extend(["-march=native", "-mtune=native"].map(String::from)); }
+    if options.aggressive {
+        b.extend(["-funroll-loops", "-fvectorize", "-fslp-vectorize", "-fomit-frame-pointer"].map(String::from));
+    }
+    if options.fast_math { b.extend(["-fno-math-errno", "-fno-trapping-math", "-ffp-contract=fast"].map(String::from)); }
+    match options.lto { LtoMode::Off => {} LtoMode::Thin => b.push("-flto=thin".into()), LtoMode::Full => b.push("-flto".into()) }
+    if options.gc_sections { b.extend(["-ffunction-sections", "-fdata-sections"].map(String::from)); }
+    Some(b)
+}
+
+/// R4a (rencana-runtime-ringan): C runtime dikompilasi SEKALI per (sumber, berkas clang, bendera) ke objek di
+/// `~/.cache/jrgc/c-runtime/` — dulu ±1,2 s di tiap build. Pembungkus `JRGC_CLANG` (sanitizer, alat uji) tidak
+/// ditembolok; kegagalan apa pun kembali ke jalur lama (`None`), tidak pernah menggagalkan build.
+fn objek_c_runtime(clang: &Path, bendera: &Option<Vec<String>>, verbose: bool) -> Option<PathBuf> {
+    let bendera = bendera.as_ref()?;
+    if std::env::var_os("JRGC_CLANG").is_some() { return None; }
+    fn fnv(h: u64, b: &[u8]) -> u64 { b.iter().fold(h, |h, x| (h ^ *x as u64).wrapping_mul(0x100000001b3)) }
+    let meta = std::fs::metadata(clang).ok()?;
+    let ubah = meta.modified().ok()?.duration_since(std::time::UNIX_EPOCH).ok()?.as_nanos();
+    let mut h = fnv(0xcbf29ce484222325, SUMBER_C_RUNTIME.as_bytes());
+    h = fnv(h, format!("\0{}\0{}\0{}\0{}", clang.display(), meta.len(), ubah, bendera.join("\x1f")).as_bytes());
+    let dir = crate::host::dir_pribadi("c-runtime").ok()?;
+    let obj = dir.join(format!("{:016x}.o", h));
+    if obj.is_file() { return Some(obj); }
+    let c = tulis_jaga_stack().ok()?;
+    let sementara = dir.join(format!("{:016x}.{}.tmp", h, std::process::id()));
+    let ok = Command::new(clang).arg("-c").arg(&c).arg("-o").arg(&sementara).args(bendera)
+        .stderr(std::process::Stdio::null()).status().is_ok_and(|s| s.success());
+    let _ = std::fs::remove_file(&c);
+    if let Some(d) = c.parent() { let _ = std::fs::remove_dir(d); }
+    if !ok || std::fs::rename(&sementara, &obj).is_err() { let _ = std::fs::remove_file(&sementara); return None; }
+    if verbose { eprintln!("[jrgc] C runtime ditembolok: {}", obj.display()); }
+    Some(obj)
+}
+
+/// Simbol C runtime yang boleh tidak ada (`weak`): ELF mengisinya nol sendiri, penaut Apple menolaknya kecuali
+/// disebut lewat `-U` (#1611). Dicocokkan dengan sumbernya oleh `simbol_lemah_lengkap`.
+const SIMBOL_LEMAH: &[&str] = &["jrg_kata_i128", "jrg_buram_jembatan_isi", "jrg_jembatan_panggil", "jrg_jembatan_lepas_titipan",
+    "jrg_kanvas_saji_buka", "jrg_kanvas_saji", "jrg_kanvas_saji_judul", "jrg_kanvas_saji_tutup", "jrg_kanvas_saji_layar",
+    "jrg_modul_boyong"];
+
+const SUMBER_C_RUNTIME: &str = concat!(include_str!("primitif.c"), "\n", include_str!("lebar_tabel.h"), include_str!("lebar.c"), "\n",
+    include_str!("korutin.c"), "\n", include_str!("jaga_stack.c"), "\n", include_str!("ryu.c"), "\n", include_str!("pecahan.c"), "\n", include_str!("pecahan128.c"));
+
 /// Sumber penjaga stack, ditulis ke berkas sementara milik pemanggilan ini saja (tes
 /// mengompilasi banyak program sekaligus, jadi namanya memuat pid dan nomor urut).
 fn tulis_jaga_stack() -> Result<PathBuf, String> {
@@ -818,7 +989,7 @@ fn tulis_jaga_stack() -> Result<PathBuf, String> {
     let d = crate::host::dir_sementara("jrgc-jaga").map_err(|e| format!("gagal membuat folder sementara: {}", crate::host::galat_io(&e)))?;
     let p = d.join(format!("jaga-{}.c", n));
     // Primitif memori (semua sasaran) lalu penjaga stack (cuma Unix; berkasnya menjaga dirinya).
-    std::fs::write(&p, concat!(include_str!("primitif.c"), "\n", include_str!("lebar_tabel.h"), include_str!("lebar.c"), "\n", include_str!("korutin.c"), "\n", include_str!("jaga_stack.c")))
+    std::fs::write(&p, SUMBER_C_RUNTIME)
         .map_err(|e| format!("gagal menulis {}: {}", p.display(), e))?;
     Ok(p)
 }
@@ -979,6 +1150,26 @@ mod tests {
     use crate::lexer::{lex, SourceFile};
     use crate::parser::parse;
 
+    /// Penulis konstanta pecahan per lebar (rencana pecahan P1): jawaban yang diukur dari clang 21 (`0.1f` →
+    /// `0x3FB99999A0000000`), dan tiap `f32` yang ditulis kembali ke bit `f32` yang sama (`llvm-as` menolak yang tidak tepat).
+    #[test]
+    fn konstanta_pecahan_per_lebar_bolak_balik() {
+        use codegen_expr::konstanta_pecahan;
+        use types::JrgType;
+        assert_eq!(konstanta_pecahan(0.1, Some("0.1"), &JrgType::F32), "0x3FB99999A0000000");
+        assert_eq!(konstanta_pecahan(0.1, Some("0.1"), &JrgType::F64), "0x3FB999999999999A");
+        assert_eq!(konstanta_pecahan(0.1, None, &JrgType::F32), "0x3FB99999A0000000");
+        let t = "1.0000000596046447753906250001";
+        assert_eq!(konstanta_pecahan(t.parse().unwrap(), Some(t), &JrgType::F32),
+                   codegen_expr::fmt_hexfloat((1.0f32 + f32::EPSILON) as f64));
+        for bit in [0u32, 1, 0x3F80_0000, 0x7F7F_FFFF, 0x0080_0000, 0x8000_0001, 0x7F80_0000, 0xC2F6_E979] {
+            let f = f32::from_bits(bit);
+            let teks = konstanta_pecahan(f as f64, None, &JrgType::F32);
+            let kembali = f64::from_bits(u64::from_str_radix(&teks[2..], 16).unwrap()) as f32;
+            assert_eq!(kembali.to_bits(), bit, "{} lewat {}", f, teks);
+        }
+    }
+
     fn parse_source(source: &str) -> ParsedFile {
         let source = SourceFile {
             id: 0,
@@ -1023,6 +1214,23 @@ mod tests {
         assert!(!ir.contains("ret i64 7"), "IR aktual:\n{}", ir);
     }
 
+    /// Registri `jawa::` bertag dipilih per program (#1384): program yang cuma menyimpan bulat tetap di registri bulat
+    /// (IR tanpa kotak), `alloc()` tanpa nilai memindah seluruh program ke mode bertag.
+    #[test]
+    fn registri_jawa_bertag_cuma_kalau_perlu() {
+        let bulat = generate_ir(&parse_source(
+            "package main\npub fn main() {\n let p = jawa::alloc(1)\n jawa::set(p, 2)\n wok(jawa::get(p) + 1)\n}\n")).unwrap();
+        assert!(bulat.contains("@jrg_jawa_get") && !bulat.contains("jrg_jawa_buka") && !bulat.contains("jrg_jawa_kotak"),
+            "program bulat ikut bertag:\n{}", bulat);
+        let tag = generate_ir(&parse_source(
+            "package main\npub fn main() {\n let p = jawa::alloc()\n wok(jawa::get(p))\n let q = jawa::alloc(3)\n wok(jawa::get(q))\n}\n")).unwrap();
+        assert!(tag.contains("@jrg_jawa_buka") && tag.contains("@jrg_jawa_kotak"), "mode bertag tidak terpasang:\n{}", tag);
+        // Putaran berikutnya mulai dari mode bulat lagi.
+        let lagi = generate_ir(&parse_source(
+            "package main\npub fn main() {\n let p = jawa::alloc(1)\n wok(jawa::get(p))\n}\n")).unwrap();
+        assert!(!lagi.contains("jrg_jawa_buka"), "mode bertag bocor ke kompilasi berikutnya");
+    }
+
     /// Handle FFI dilepas HANYA kalau terbukti tidak keluar dari bloknya (`codegen_lepas`): disalin ke array,
     /// dikembalikan, ditangkap closure, dialiaskan, atau dimasukkan literal berarti tidak dilepas.
     #[test]
@@ -1054,14 +1262,14 @@ mod tests {
     #[test]
     fn production_defaults_are_optimized_and_dead_strip_sections() {
         let options = NativeCompileOptions::default();
-        assert_eq!(options.opt_level, 2);
+        assert_eq!(options.opt_level, 3);
         assert!(options.gc_sections);
         assert!(!options.native_cpu);
         assert!(!options.aggressive);
         assert!(!options.fast_math);
         assert!(!options.strip);
         assert_eq!(options.lto, LtoMode::Off);
-        assert_eq!(options.linker, LinkerMode::System);
+        assert_eq!(options.linker, LinkerMode::AutoLld);
         assert_eq!(options.pgo, PgoMode::Off);
     }
 
@@ -1106,10 +1314,12 @@ mod tests {
         let ir = generate_ir_with_options(
             &file,
             CodegenOptions {
-                fast_math: true,
+                fast_math: true, debug: false,
                 full_buffered_stdout: true,
                 ptr32: false,
                 bebas: false,
+                fp128_bawaan: false,
+                rekursi_tabel: false,
             },
         )
         .unwrap();
@@ -1166,6 +1376,37 @@ mod tests {
         let ir = generate_ir(&file).unwrap();
         assert!(ir.contains("@jrg_panic_slice_oob(i64"), "IR aktual:\n{}", ir);
         assert!(ir.contains("icmp sgt i64"), "IR aktual:\n{}", ir);
+    }
+
+    /// Tiap deklarasi `weak` tanpa isi di C runtime ada di `SIMBOL_LEMAH` (yang `jrg_rek*`/`jrgrek` cuma dikompilasi di Linux).
+    #[test]
+    fn simbol_lemah_lengkap() {
+        const LEMAH: &str = "__attribute__((weak))";
+        let polos: String = SUMBER_C_RUNTIME.lines().filter(|b| !b.trim_start().starts_with('#'))
+            .map(|b| b.split("//").next().unwrap_or("").to_string() + "\n").collect();
+        let mut ada: Vec<String> = polos.split(';').map(|p| p.rsplit("*/").next().unwrap_or(p))
+            .filter(|p| p.contains(LEMAH) && !p.contains('=')).map(|p| {
+            let p = p.rsplit('}').next().unwrap_or(p).replace(LEMAH, " ");
+            let kepala = p.split(['(', '[']).next().unwrap_or("").trim().to_string();
+            kepala.rsplit([' ', '*', '\n']).next().unwrap_or("").to_string()
+        }).filter(|n| !n.contains("jrgrek") && !n.starts_with("jrg_rek_")).collect();
+        let mut daftar: Vec<String> = SIMBOL_LEMAH.iter().map(|s| s.to_string()).collect();
+        ada.sort();
+        daftar.sort();
+        assert_eq!(ada, daftar);
+    }
+
+    /// #1610: di macOS `rust-lld` dari toolchain Rust pernah terpilih sendiri, dan semua `--emit-llvm` gagal ditaut.
+    #[test]
+    fn lld_dipilih_sendiri_cuma_untuk_elf() {
+        if std::env::var_os("JRGC_LLD").is_some() { return; }
+        let dir = std::env::temp_dir().join(format!("jrg_lld_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("ld.lld"), "").unwrap();
+        let cari = |s| find_lld(&dir.join("clang"), s);
+        let hasil = (cari(TargetLinkerFlavor::Elf), cari(TargetLinkerFlavor::Darwin), cari(TargetLinkerFlavor::Msvc));
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(hasil, (Some(dir.join("ld.lld")), None, None));
     }
 
     #[test]

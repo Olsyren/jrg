@@ -1,6 +1,64 @@
 // Tabel bersama `tests/llvm_parity.rs` dan `tests/jit_parity.rs`; disisipkan lewat `include!`.
 
 const GAGAL_SAAT_JALAN: &[(&str, &str, &str, &str)] = &[
+    // #1577, #1578.
+    ("from_pairs dari nilai: elemen bukan pasangan", r#"package main
+pub fn main() {
+ wok("dulu")
+ let p = [["a", 1], 5]
+ wok(dict::from_pairs(p))
+}"#,
+     "dulu", "elemen di index 1 harus pasangan [kunci, nilai], dapat `int`"),
+    ("from_pairs dari nilai: pasangan kurang isi", r#"package main
+pub fn main() {
+ wok("dulu")
+ let p = [["a", "b"], ["c"]]
+ wok(dict::from_pairs(p))
+}"#,
+     "dulu", "elemen di index 1 harus pasangan [kunci, nilai], dapat 1 elemen"),
+    ("from_pairs dari nilai: larik bilangan", r#"package main
+pub fn main() {
+ wok("dulu")
+ let p = [1, 2]
+ wok(dict::from_pairs(p))
+}"#,
+     "dulu", "elemen di index 0 harus pasangan [kunci, nilai], dapat `int`"),
+    ("from_pairs dari nilai: bukan larik", r#"package main
+pub fn main() {
+ wok("dulu")
+ let p = "ab"
+ wok(dict::from_pairs(p))
+}"#,
+     "dulu", "argumen ke-1 harus array, dapat `string`"),
+    ("indeks tuple bertag di luar batas", r#"package main
+pub fn main() {
+ wok("dulu")
+ let m = [5, ("b", 2.5)]
+ wok(m[1][1], m[1][2])
+}"#,
+     "dulu", "index [2] di luar batas — tuple ini isinya 2 elemen"),
+    // AGI-20261223-05: jenisnya baru diketahui saat jalan, sesudah semua argumen dihitung.
+    ("arr::insert atas nilai bertag yang bukan array", "package main\nfn f() -> int {\n    wok(\"argumen\")\n    return 1\n}\n\
+     pub fn main() {\n    let xs = [[1, 2], \"hi\"]\n    let a = xs[1]\n    wok(arr::insert(a, f(), 99))\n}",
+     "argumen", "arr::insert: argumen ke-1 harus array, dapat `string`"),
+    // N3 (rencana-rilis-nol-overhead): tanpa tulisan per panggilan, nama fungsi dan lokasi satu-situsnya tetap disebut.
+    ("stack habis menyebut fungsi rekursif satu situs", "package main\nfn turun(n: int) -> int { return turun(n + 1) + 1 }\npub fn main() {\n wok(\"mulai\")\n wok(turun(0))\n}\n",
+     "mulai", "rekursi terlalu dalam di fungsi `turun`"),
+    // Temuan Bayu 2026-12-14: deret tetap dulu menjawab `NaN` tanpa suara.
+    ("dok::stat_correlation atas deret tetap", "package main\npub fn main() {\n wok(\"a\")\n wok(dok::stat_correlation([1, 2, 3], [2, 2, 2]))\n}\n", "a", "deret ke-2 tetap (semua nilainya sama), korelasi tidak terdefinisi"),
+    ("dok::stat_linreg atas x yang semuanya sama", "package main\npub fn main() {\n wok(\"a\")\n wok(dok::stat_linreg([4, 4, 4], [1, 2, 3]))\n}\n", "a", "semua nilai x sama, garis regresinya tidak terdefinisi"),
+    // Statistik atas `f128` (2026-12-13): LLVM dulu menjawab `mean` lewat `float`, disempitkan diam-diam.
+    ("statistik atas f128 ditolak, bukan disempitkan",
+     "fn main() {\n let zs: []f128 = [0.1, 0.2]\n wok(arr::sum(zs))\n wok(arr::mean(zs))\n}", "0.30000000000000000000000000000000004",
+     "`arr::mean` belum ada untuk `f128`"),
+    ("median atas f128 dalam bentuk method ditolak",
+     "fn main() {\n let zs: []f128 = [0.1, 0.2]\n wok(zs.product())\n wok(zs.median())\n}", "0.020000000000000000000000000000000003",
+     "`arr::median` belum ada untuk `f128`"),
+    // #1365: `time::sleep`/`sleep`/`time::sleep_ms` atas teks dan `bool` — dulu LLVM menjalankannya diam-diam (`as float`).
+    ("time::sleep atas teks", "fn main() {\n wok(\"a\")\n time::sleep(\"0\")\n wok(\"b\")\n}", "a", "butuh angka, dapat `string`"),
+    ("sleep atas bool", "fn main() {\n wok(\"a\")\n sleep(true)\n wok(\"b\")\n}", "a", "butuh angka, dapat `bool`"),
+    ("time::sleep_ms atas teks", "fn main() {\n wok(\"a\")\n time::sleep_ms(\"0\")\n wok(\"b\")\n}", "a",
+     "time::sleep_ms: butuh angka (milidetik), dapat `string`"),
     // #1198: kebuntuan selagi badan `tangkap` menunggu kunci, hasil Future, atau channel (pemicunya goroutine lain)
     // jadi `Err` badan itu; goroutine yang tetap buntu dilaporkan di akhir — dulu LLVM menghentikan program di tempat.
     ("kebuntuan di dalam tangkap atas kunci dan Future",
@@ -144,6 +202,23 @@ const GAGAL_SAAT_JALAN: &[(&str, &str, &str, &str)] = &[
      "a", "tidak bisa `-` antara `string` dan `int`"),
     ("bertag: string % int", "package main\npub fn main() {\n var x = nil\n x = \"ab\"\n wok(\"a\")\n wok(x % 5)\n}",
      "a", "di JRG `%` cuma sisa bagi"),
+    // Fase 7c-3: pecahan lawan nilai bertag yang bukan bilangan — LLVM dulu membaca bit kotaknya sebagai `double`
+    // dan menjawab `1.5`/`0.0` diam-diam.
+    // Fase 8b-2: `math::gcd`/`lcm` atas bulat lebar dihitung di 128 bit, kalimat gagalnya kalimat acuan.
+    ("gcd i128 MIN", "package main\npub fn main() {\n let m: i128 = -170141183460469231731687303715884105727 - 1\n wok(\"a\")\n wok(math::gcd(m, 6))\n}",
+     "a", "math::gcd: `-170141183460469231731687303715884105728` tidak punya lawan positif di integer 128 bit"),
+    ("clamp i128 batas terbalik", "package main\npub fn main() {\n let x: i128 = 18446744073709551616\n wok(\"a\")\n wok(math::clamp(5, x, 10))\n}",
+     "a", "math::clamp: batas terbalik — lo (`18446744073709551616`) lebih besar dari hi (`10`)"),
+    ("pangkat i32 melewati 128 bit", "package main\npub fn main() {\n let a: i32 = 3\n wok(\"a\")\n wok(a ** 200)\n}",
+     "a", "3 ** 200"),
+    ("nilai bertag bukan fungsi dipanggil", "package main\nfn m(f, x) { return f(x) }\nfn pakai(h) { return h(5, 1) }\npub fn main() {\n wok(\"a\")\n wok(pakai(m))\n}",
+     "a", "nilai bertipe `int` bukan fungsi"),
+    ("lcm i128 meluap", "package main\npub fn main() {\n let m: i128 = 170141183460469231731687303715884105727\n wok(\"a\")\n wok(math::lcm(m, 2))\n}",
+     "a", "math::lcm: hasilnya kelewat besar buat integer 128 bit"),
+    ("bertag: bool + float", "package main\npub fn main() {\n let xs = [true, \"x\"]\n wok(\"a\")\n wok(xs[0] + 1.5)\n}",
+     "a", "tidak bisa `+` antara `bool` dan `float`"),
+    ("bertag: array * float", "package main\npub fn main() {\n let xs = [[1], \"x\"]\n wok(\"a\")\n wok(xs[0] * 2.0)\n}",
+     "a", "tidak bisa `*` antara `array` dan `float`"),
     // Fase AMAN-29 (#908): masukan berbaris baru tidak memalsukan baris pesan, yang panjang dipotong.
     ("pesan: teks berbaris baru di-escape", "package main\npub fn main() {\n wok(\"a\")\n wok(str::to_int(\"12\\nPALSU: x\"))\n}", "a", "teks `12\\u{a}PALSU: x` bukan bilangan bulat"),
     // Fase AMAN-37 (#927): array bertag yang isinya tak sebanding: `sort` menyebut `array`, `<` menyebut daunnya.
@@ -285,6 +360,34 @@ const GAGAL_SAAT_JALAN: &[(&str, &str, &str, &str)] = &[
      "sebelum", "range: argumen ke-2 butuh bilangan bulat, dapat pecahan `2.5`"),
     ("future::timeout dengan batas pecahan", "package main\npub fn main() { let f = Future::new(|| 1)\n wok(\"sebelum\")\n wok(future::timeout(f, 2.5)) }",
      "sebelum", "future::timeout: argumen 2 harus int >= 0 (milidetik), dapat `float`"),
+    // AGI-20261120-14 lanjutan (fase 6b): kalimat luar batas LLVM dulu menyebut `i64::MAX`, bukan angka yang ditulis.
+    ("indeks u64 di luar 64 bit bertanda", "package main\npub fn main() {\n let a = [10, 20, 30]\n let b: u64 = 18446744073709551615\n wok(\"sebelum\")\n wok(a[b])\n}",
+     "sebelum", "index [18446744073709551615] di luar batas"),
+    ("indeks i128 di bawah 64 bit bertanda", "package main\npub fn main() {\n let s = \"abc\"\n let b: i128 = -18446744073709551617\n wok(\"sebelum\")\n wok(s[b])\n}",
+     "sebelum", "index [-18446744073709551617] di luar batas"),
+    // Fase 7b: luapan `i128` menyebut operan utuh dan memakai kalimat acuan — dulu operannya dipotong 64 bit (`-1 + 1`).
+    ("luapan i128 tambah", "package main\npub fn main() {\n let a: i128 = 170141183460469231731687303715884105727\n wok(\"sebelum\")\n wok(a + 1)\n}",
+     "sebelum", "hasil `170141183460469231731687303715884105727 + 1` kelewat besar buat integer"),
+    ("luapan i128 bagi MIN", "package main\npub fn main() {\n let a: i128 = -170141183460469231731687303715884105728\n wok(\"sebelum\")\n wok(a / -1)\n}",
+     "sebelum", "hasil `-170141183460469231731687303715884105728 / -1` kelewat besar buat integer"),
+    ("negasi i128 MIN", "package main\npub fn main() {\n let a: i128 = -170141183460469231731687303715884105728\n wok(\"sebelum\")\n wok(-a)\n}",
+     "sebelum", "tidak ada lawan positifnya di integer 128 bit"),
+    ("pangkat i128 meluap", "package main\npub fn main() {\n let a: i128 = 2\n wok(\"sebelum\")\n wok(a ** 127)\n}",
+     "sebelum", "hasil `2 ** 127` kelewat besar buat integer"),
+    ("geser i128 kebanyakan", "package main\npub fn main() {\n let a: i128 = 18446744073709551616\n let n: i128 = 18446744073709551616\n wok(\"sebelum\")\n wok(a << n)\n}",
+     "sebelum", "`18446744073709551616 << 18446744073709551616` — integer JRG cuma 128 bit"),
+    ("geser dengan jumlah i128 negatif", "package main\npub fn main() {\n let a = 5\n let n: i128 = -18446744073709551616\n wok(\"sebelum\")\n wok(a << n)\n}",
+     "sebelum", "`5 << -18446744073709551616` — jumlah geseran tidak boleh negatif"),
+    // AGI-20261203-12: LLVM dulu tanpa batas elemen, dan kapasitas `u64`/`i128` dipotong ke 64 bit bawahnya (jadi `1`).
+    ("Chan::new di atas batas elemen", "package main\npub fn main() { let n = 20000000\n wok(\"sebelum\")\n let c = Chan::new(n)\n wok(c.cap()) }",
+     "sebelum", "Chan::new: minta 20000000 elemen sekaligus, batasnya 16777216"),
+    ("Chan::new berkapasitas u64 raksasa", "package main\npub fn main() { let b: u64 = 18446744073709551615\n wok(\"sebelum\")\n let c = Chan::new(b)\n wok(c.cap()) }",
+     "sebelum", "Chan::new: minta 18446744073709551615 elemen sekaligus, batasnya 16777216"),
+    ("Chan::new berkapasitas i128 di atas 64 bit", "package main\npub fn main() { let b: i128 = 18446744073709551617\n wok(\"sebelum\")\n let c = Chan::new(b)\n wok(c.cap()) }",
+     "sebelum", "Chan::new: minta 18446744073709551617 elemen sekaligus, batasnya 16777216"),
+    // AGI-20261203-11: LLVM dulu menjawab `None` (`-5`) atau menunggu (yang raksasa membungkus jadi positif).
+    ("future::timeout dengan batas negatif", "package main\npub fn main() { let f = Future::new(|| 1)\n wok(\"sebelum\")\n wok(future::timeout(f, -9223372036854776)) }",
+     "sebelum", "future::timeout: argumen 2 harus int >= 0 (milidetik), dapat `int`"),
     ("fs::chmod dengan mode pecahan", "package main\npub fn main() { wok(\"sebelum\")\n fs::chmod(\"/tmp/jrg-tidak-ada-chmod\", 4.5) }",
      "sebelum", "argumen tidak cocok untuk `fs::chmod` — dapat (string, float), bentuk yang diterima: fs::chmod(path: string, mode: int)"),
     ("builtin jembatan dengan argumen berjenis salah", "package main\npub fn main() { wok(\"sebelum\")\n wok(crypto::random_int(1.5, 3)) }",
@@ -1263,4 +1366,48 @@ pub fn main() {
      "package main\nfn foo() -> int { return 99 }\npub fn main() {\n    let foo = 123\n    wok(\"sebelum\")\n    wok(foo())\n}\n",
      "sebelum",
      "bukan fungsi"),
+    // Fase 9: cast nilai bertag ke pointer dipilih dari tagnya saat jalan — dulu ditolak LLVM saat kompilasi.
+    ("cast pecahan bertag ke pointer",
+     "package main\npub fn main() {\n    let xs = [1, 2.5]\n    wok(\"sebelum\")\n    wok(xs[1] as *const int)\n}\n",
+     "sebelum", "`float` tidak bisa jadi `pointer`"),
+    ("cast bulat negatif bertag ke pointer",
+     "package main\npub fn main() {\n    let xs = [1, -1, \"t\"]\n    wok(\"sebelum\")\n    wok(xs[1] as *mut u8)\n}\n",
+     "sebelum", "angka negatif tidak punya padanan"),
+    // 655: field struct dari `json::merge` diketahui saat jalan — daftar dan saran ejaannya ikut field tambahan.
+    ("field tak ada dibaca atas struct dari json::merge",
+     "package main\nstruct P { pub x: int, pub y: int }\nimpl P { pub fn jum(self) -> int { self.x + self.y } }\npub fn main() {\n    let k = \"w\"\n    var m = json::merge(dict { z: 2 }, P { x: 1, y: 0 })\n    wok(\"sebelum\")\n    wok(m.q)\n}\n",
+     "sebelum", "tidak punya method atau field bernama `q` (kalau maksudnya field/key, yang ada: x, y, z)"),
+    ("field tak ada dibaca lewat kunci variabel atas struct dari json::merge",
+     "package main\nstruct P { pub x: int, pub y: int }\nimpl P { pub fn jum(self) -> int { self.x + self.y } }\npub fn main() {\n    let k = \"w\"\n    var m = json::merge(dict { z: 2 }, P { x: 1, y: 0 })\n    wok(\"sebelum\")\n    wok(m[k])\n}\n",
+     "sebelum", "field `w` tidak ditemukan di struct `P` — field yang ada: x, y, z"),
+    ("field tak ada ditulis lewat kunci variabel atas struct dari json::merge",
+     "package main\nstruct P { pub x: int, pub y: int }\nimpl P { pub fn jum(self) -> int { self.x + self.y } }\npub fn main() {\n    let k = \"w\"\n    var m = json::merge(dict { z: 2 }, P { x: 1, y: 0 })\n    wok(\"sebelum\")\n    m[k] = 7\n}\n",
+     "sebelum", "struct `P` tidak punya field `w` — maksudnya `x`?"),
+    ("method tak ada atas struct dari json::merge",
+     "package main\nstruct P { pub x: int, pub y: int }\nimpl P { pub fn jum(self) -> int { self.x + self.y } }\npub fn main() {\n    let k = \"w\"\n    var m = json::merge(dict { z: 2 }, P { x: 1, y: 0 })\n    wok(\"sebelum\")\n    wok(m.jm())\n}\n",
+     "sebelum", "(kalau maksudnya field/key, yang ada: x, y, z) — maksudnya `jum`?"),
+    // AGI-20261203-01/10: `var f: fn` belum diisi dan `nil` di tempat fungsi gagal dengan kalimat acuan, dulu SIGSEGV.
+    ("var fn belum diisi lewat fn bersarang bernama sama",
+     "package main\npub fn main() {\n    var f: fn() -> int\n    fn f() -> int { return 42 }\n    wok(\"sebelum\")\n    wok(f())\n}\n",
+     "sebelum", "`f` dibaca sebelum diisi"),
+    ("var fn belum diisi sesudah pola struct berfield sama",
+     "package main\nstruct S { f: int }\npub fn main() {\n    var f: fn() -> int\n    let S { f: a } = S { f: 1 }\n    wok(a)\n    wok(f())\n}\n",
+     "1", "`f` dibaca sebelum diisi"),
+    ("nil ke tempat fungsi lalu dipanggil",
+     "package main\nfn panggil(f: fn() -> int) -> int {\n    return f()\n}\npub fn main() {\n    wok(\"sebelum\")\n    var g: fn() -> int = nil\n    wok(panggil(g))\n}\n",
+     "sebelum", "nilai bertipe `nil` bukan fungsi"),
+    // Struct tanpa method operatornya dan `dict::` atas bukan-dict: gagal SAAT JALAN seperti acuan (std/desimal, std/yaml).
+    ("operator atas struct tanpa method operatornya",
+     "package main\nstruct D { pub n: int }\nimpl D {\n    pub fn add(self, b) { return D { n: self.n + b.n } }\n}\npub fn main() {\n    wok((D { n: 1 } + D { n: 2 }).n)\n    wok(tangkap(|| D { n: 1 } / D { n: 3 }).is_err())\n    wok(\"sebelum\")\n    wok(D { n: 1 } / D { n: 3 })\n}\n",
+     "3\ntrue\nsebelum", "tidak bisa `/` antara `struct:D` dan `struct:D`"),
+    ("dict:: atas fungsi",
+     "package main\npub fn main() {\n    wok(\"sebelum\")\n    wok(dict::keys(|x| x))\n}\n",
+     "sebelum", "dict::keys: argumen ke-1 harus dict, dapat `closure`"),
+    // AGI-20261203-14: argumen builtin bernamespace yang kurang dievaluasi dulu, lalu gagal saat jalan.
+    ("argumen HOF bernamespace kurang: argumennya dievaluasi dulu",
+     "package main\nfn efek() -> []int {\n    wok(\"EFEK_JALAN\")\n    return [1, 2]\n}\npub fn main() {\n    let _ = arr::map(efek())\n}\n",
+     "EFEK_JALAN", "`arr::map` butuh 2 argumen, dapat 1"),
+    ("builtin bernamespace kurang argumen di dalam wok",
+     "package main\npub fn main() {\n    wok(\"sebelum\")\n    wok(str::upper())\n}\n",
+     "sebelum", "`str::upper` butuh 1 argumen, dapat 0"),
 ];

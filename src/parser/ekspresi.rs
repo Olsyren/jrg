@@ -33,6 +33,9 @@ pub fn lengan_dari_koalesensi(arms: &[MatchArm]) -> bool {
 /// Penanda `let` hasil penurunan `a, b := e` (di field `lifetime`, yang tidak dipakai di sana).
 pub const PENANDA_BONGKAR_PENDEK: &str = ":=";
 
+/// Penanda `let` hasil penurunan `let POLA = e else { .. }` (field `lifetime`): namanya cuma ekspor pola aslinya.
+pub const PENANDA_LET_ELSE: &str = "else";
+
 /// Asal sebuah `let`: 0 ditulis pemakai, 1 pola parameter, 2 pola nilai `for`, 3 `a, b := e` —
 /// dua yang terakhir hasil penurunan parser, jadi pesannya tidak boleh menyebut `let`.
 pub fn asal_let(ls: &LetStmt) -> u8 {
@@ -99,7 +102,7 @@ impl Parser {
         let lo = operand.span();
         self.advance();
         let rhs = Box::new(self.parse_expr_with_bp(87)?);
-        Ok(Expr::Binary { op: BinaryOp::Pow, lhs: Box::new(operand), rhs, span: self.merge_span(lo) })
+        Ok(Expr::biner(BinaryOp::Pow, Box::new(operand), rhs, self.merge_span(lo)))
     }
 
     pub(crate) fn parse_expr_with_bp(&mut self, min_bp: u8) -> Result<Expr, ParseError> {
@@ -198,7 +201,7 @@ impl Parser {
                         continue;
                     }
                     let rhs = Box::new(self.parse_expr_with_bp(r_bp)?);
-                    lhs = Expr::Binary { op, lhs: Box::new(lhs), rhs, span: self.merge_span(lo) };
+                    lhs = Expr::biner(op, Box::new(lhs), rhs, self.merge_span(lo));
                     continue;
                 }
             }
@@ -340,7 +343,7 @@ impl Parser {
                 // Literal 2^127 sah cuma sebagai operand LANGSUNG: `-1701…728.abs()` berarti
                 // `-(1701…728.abs())`, dan di sana literalnya berdiri sendiri.
                 if let Some(sp) = self.literal_min.take() {
-                    if !matches!(&expr, Expr::Literal(LitKind::Int(v), s)
+                    if !matches!(&expr, Expr::Literal(LitKind::Int(v, _), s)
                                  if *v == i128::MAX as u128 + 1 && *s == sp) {
                         return Err(ParseError {
                             msg: crate::interpreter::pesan_literal_luber(
@@ -486,9 +489,13 @@ impl Parser {
                         });
                     }
                 }
-                Ok(Expr::Literal(LitKind::Int(v), sp))
+                Ok(Expr::Literal(LitKind::bulat(v), sp))
             }
-            TokenKind::FloatLit(v) => { let v = *v; self.advance(); Ok(Expr::Literal(LitKind::Float(v), self.merge_span(lo))) }
+            TokenKind::FloatLit(v, t) => {
+                let lit = LitKind::pecahan_teks(*v, t.clone());
+                self.advance();
+                Ok(Expr::Literal(lit, self.merge_span(lo)))
+            }
             TokenKind::ImaginaryLit(v) => { let v = *v; self.advance(); Ok(Expr::Literal(LitKind::Imag(v), self.merge_span(lo))) }
             TokenKind::RuneLit(c) => { let c = *c; self.advance(); Ok(Expr::Literal(LitKind::Rune(c), self.merge_span(lo))) }
             TokenKind::StringLit(s) => { let s = s.clone(); self.advance(); Ok(Expr::Literal(LitKind::Str(s), self.merge_span(lo))) }
@@ -655,7 +662,7 @@ impl Parser {
         }
         // `f(c ? a : b)`: di daftar argumen galatnya sudah di `a`, tepat sesudah `?`.
         if matches!(kb(1), Some(TokenKind::Question)) && matches!(self.current().kind,
-            TokenKind::IntLit(_) | TokenKind::FloatLit(_) | TokenKind::StringLit(_) | TokenKind::Ident(_)
+            TokenKind::IntLit(_) | TokenKind::FloatLit(..) | TokenKind::StringLit(_) | TokenKind::Ident(_)
             | TokenKind::KwTrue | TokenKind::KwFalse) {
             return Some(concat!(
                 "ternary di JRG ditulis `syarat $ a : b` — `?` di JRG cuma berarti meneruskan ",

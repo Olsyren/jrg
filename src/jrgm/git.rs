@@ -42,7 +42,7 @@ impl Kunci {
         Ok(Kunci { berkas, isi, dipakai: Vec::new(), berubah: false })
     }
 
-    fn cari(&self, url: &str, rev: &str) -> Option<&str> {
+    pub(crate) fn cari(&self, url: &str, rev: &str) -> Option<&str> {
         self.isi.iter().find(|(u, r, _)| u == url && r == rev).map(|(_, _, c)| c.as_str())
     }
 
@@ -216,36 +216,12 @@ pub(crate) fn cmd_update(nama: Option<&str>) -> Result<(), String> {
     if !akar.join("jrgm.toml").is_file() {
         return Err("jrgm update: tidak ada `jrgm.toml` di sini — jalankan dari akar proyek".into());
     }
-    let mut kunci = Kunci::baca(&akar)?;
-    let mut tumpukan = vec![akar.clone()];
-    let mut sudah: Vec<String> = Vec::new();
-    let (mut maju, mut tetap, mut cocok) = (0, 0, false);
-    while let Some(dir) = tumpukan.pop() {
-        let m = super::manifes::Manifest::load(&dir)?;
-        for d in m.dependencies.iter().chain(if dir == akar { m.dev_dependencies.iter() } else { [].iter() }) {
-            let Some((url, rev)) = &d.git else { tumpukan.push(d.akar.clone()); continue };
-            let kunci_ini = format!("{} @ {}", url, rev);
-            if sudah.contains(&kunci_ini) { continue; }
-            sudah.push(kunci_ini);
-            let lama = kunci.cari(url, rev).map(str::to_string);
-            let segarkan = nama.map_or(true, |n| n == d.nama);
-            cocok |= nama == Some(d.nama.as_str());
-            let dir_dep = siapkan(&mut kunci, &d.nama, url, rev, segarkan)?;
-            let baru = kunci.cari(url, rev).unwrap_or("").to_string();
-            match &lama {
-                Some(l) if *l == baru => tetap += 1,
-                _ => {
-                    maju += 1;
-                    crate::cetak_t!("  {} {} -> {}", d.nama, lama.as_deref().map_or("(baru)", |l| &l[..12.min(l.len())]), &baru[..12.min(baru.len())]);
-                }
-            }
-            tumpukan.push(dir_dep);
-        }
-    }
+    let mut sg = super::dependensi::Segar { nama: nama.map(str::to_string), sudah: Vec::new(), maju: 0, tetap: 0, cocok: false };
+    super::dependensi::graf_segar(&akar, true, Some(&mut sg))?;
+    let (maju, tetap, cocok) = (sg.maju, sg.tetap, sg.cocok);
     if let Some(n) = nama.filter(|_| !cocok) {
         return Err(format!("jrgm update: `{}` bukan dependensi git proyek ini", n));
     }
-    kunci.simpan()?;
     if maju + tetap == 0 {
         crate::cetak_t!("tidak ada dependensi git; dependensi path selalu terbaca versi terakhirnya");
     } else {
@@ -290,7 +266,7 @@ pub(crate) fn cmd_publish(dry_run: bool) -> Result<(), String> {
     // Tujuan dari manifes orang lain tidak boleh jadi opsi `git push` (`--receive-pack=..`, AGI-20261119-22).
     super::manifes::periksa_git("repositori", &tujuan, "HEAD").map_err(|e| format!("jrgm publish: {}", e))?;
     super::perintah::cmd_build("dev", None, false, true)?;
-    if akar.join("tests").is_dir() { super::perintah::cmd_test(None, false, false, 120)?; }
+    if akar.join("tests").is_dir() { super::perintah::cmd_test(None, false, false, false, 120)?; }
     let commit = git(&["rev-parse", "HEAD"], Some(&akar))?;
     if dry_run {
         crate::cetak_t!("akan menandai commit {} sebagai `{}` dan mendorongnya ke {}", &commit[..12], tag, tujuan);

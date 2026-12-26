@@ -54,6 +54,19 @@ int64_t jrg_rune_utf8(int32_t cp, char *buf) {
     return 4;
 }
 
+// Tampilan pointer mentah (`x as *const T`): `<ptr 0x..>` heksadesimal huruf kecil, seperti `{:x}` acuan.
+void jrg_tampil_alamat(uint64_t a, const char **op, int64_t *ol) {
+    char tmp[32];
+    int n = 0;
+    do { tmp[n++] = "0123456789abcdef"[a & 15]; a >>= 4; } while (a != 0);
+    char *p = jrg_alloc(n + 8, 1);
+    memcpy(p, "<ptr 0x", 7);
+    for (int i = 0; i < n; i++) p[7 + i] = tmp[n - 1 - i];
+    p[7 + n] = '>';
+    *op = p;
+    *ol = n + 8;
+}
+
 // `str::join(isi, pemisah)`: satu alokasi sebesar hasilnya, lalu disalin berurutan.
 void jrg_gabung_kegedean(int64_t n, const char *sp, int64_t sl, int64_t total);
 void jrg_str_join(const JrgStr *isi, int64_t n, const char *sp, int64_t sl, const char **op, int64_t *ol) {
@@ -172,6 +185,29 @@ void *jrg_dict_baru(int64_t n, int64_t langkah, int64_t jajar) {
     return mentah + sizeof(JrgPetaKepala);
 }
 
+// Evakuasi pembawa (arena-rancangan langkah 3): penyangga dict dan kuncinya pindah kalau lahir sesudah titik arena
+// (`jrg_evak_perlu_pindah`); indeks hash yang tertinggal di sana dibuang, dibangun lagi saat dipakai. Nilainya ditelusuri IR.
+_Bool jrg_evak_perlu_pindah(const void *p);
+const void *jrg_evak_salin(const void *p, int64_t n);
+void jrg_evak_catat(int64_t n);
+void jrg_evak_dict(JrgDict *d, int64_t langkah) {
+    if (d->ptr == 0) return;
+    JrgPetaKepala *h = jrg_peta_kepala(d->ptr);
+    if (jrg_evak_perlu_pindah(h)) {
+        char *nb = jrg_dict_baru(d->len, langkah, 16);
+        if (d->len > 0) memcpy(nb, d->ptr, (size_t)(d->len * langkah));
+        jrg_peta_kepala(nb)->terurut = h->terurut;
+        d->ptr = nb;
+    } else if (h->indeks != 0 && jrg_evak_perlu_pindah(h->indeks)) {
+        h->indeks = 0; h->n_indeks = 0; h->terindeks = 0;
+    }
+    jrg_evak_catat(d->len * langkah);
+    for (int64_t i = 0; i < d->len; i++) {
+        JrgStr *kunci = (JrgStr *)((char *)d->ptr + i * langkah);
+        kunci->ptr = (const char *)jrg_evak_salin(kunci->ptr, kunci->len);
+    }
+}
+
 static void jrg_peta_catat(JrgPetaKepala *h, const void *p, int64_t i, int64_t langkah) {
     const JrgStr *k = jrg_peta_kunci(p, i, langkah);
     uint64_t s = jrg_peta_hash(k->ptr, k->len) & (uint64_t)(h->n_indeks - 1);
@@ -179,14 +215,57 @@ static void jrg_peta_catat(JrgPetaKepala *h, const void *p, int64_t i, int64_t l
     h->indeks[s] = (int32_t)(i + 1);
 }
 
+// Indeks hash lahir di `calloc` (kepalanya bisa di luar loop berarena, AGI-20261119-28) dan dicatat di sini urut
+// lahir, dengan kursor arena saat itu; `jrg_arena_pulih_ke` membebaskan yang kepalanya ikut dibuang (#1382).
+typedef struct { uintptr_t kepala; int32_t *indeks; uintptr_t pos; } JrgIndeksCatat;
+static JrgIndeksCatat *jrg_indeks_daftar;
+// `jrg_indeks_n`/`jrg_titipan_n` dibaca `jrg_arena_pulih_ke`: catatan kosong = tanpa panggilan (R0: ±64 instruksi per
+// pemulihan, 4 % `mixed_report`).
+int64_t jrg_indeks_n;
+static int64_t jrg_indeks_kap;
+uintptr_t jrg_arena_kursor_kini(void);
+_Bool jrg_arena_di_atas(uintptr_t p, uintptr_t kursor, uintptr_t chunk);
+
+static void jrg_indeks_catat(const JrgPetaKepala *h, int32_t *indeks) {
+    if (jrg_indeks_n == jrg_indeks_kap) {
+        int64_t k = jrg_indeks_kap < 16 ? 16 : jrg_indeks_kap * 2;
+        JrgIndeksCatat *b = realloc(jrg_indeks_daftar, (size_t)k * sizeof *b);
+        if (b == 0) return;
+        jrg_indeks_daftar = b;
+        jrg_indeks_kap = k;
+    }
+    JrgIndeksCatat *c = &jrg_indeks_daftar[jrg_indeks_n++];
+    c->kepala = (uintptr_t)h;
+    c->indeks = indeks;
+    c->pos = jrg_arena_kursor_kini();
+}
+
+// Dipanggil sebelum arena dipulihkan ke titik ini, dari belakang sampai catatan pertama yang lahir sebelum titik. Yang tetap
+// hidup diberi posisi titik ini: urutannya terjaga, dan pemulihan loop LUAR masih menemukannya (dulu 0, bocor: #1548).
+void jrg_peta_indeks_pulih(uintptr_t kursor, uintptr_t chunk) {
+    int64_t i = jrg_indeks_n, tulis;
+    while (i > 0 && jrg_indeks_daftar[i - 1].pos != kursor && jrg_arena_di_atas(jrg_indeks_daftar[i - 1].pos, kursor, chunk)) i--;
+    tulis = i;
+    for (int64_t j = i; j < jrg_indeks_n; j++) {
+        JrgIndeksCatat c = jrg_indeks_daftar[j];
+        if (jrg_arena_di_atas(c.kepala, kursor, chunk)) { free(c.indeks); continue; }
+        c.pos = kursor;
+        jrg_indeks_daftar[tulis++] = c;
+    }
+    jrg_indeks_n = tulis;
+}
+
 // Indeks mencakup tepat `len` pasangan pertama; disusul sedikit demi sedikit kalau bisa.
 static void jrg_peta_indeks(JrgPetaKepala *h, const void *p, int64_t len, int64_t langkah) {
-    if (h->indeks == 0 || h->terindeks > len || h->n_indeks < 2 * len) {
+    if (h->indeks != 0 && h->terindeks > len && h->n_indeks >= 2 * len) {
+        memset(h->indeks, 0, (size_t)h->n_indeks * sizeof(int32_t));
+        h->terindeks = 0;
+    }
+    if (h->indeks == 0 || h->n_indeks < 2 * len) {
         int64_t n = 16;
         int64_t sasaran = 2 * (h->kap > len ? h->kap : len);
         while (n < sasaran) n *= 2;
-        // Di luar arena: indeks lahir malas, sering di putaran loop berarena yang pemulihannya melepasnya padahal
-        // dict-nya hidup di luar loop (AGI-20261119-28). Tidak dibebaskan: kepala yang memegangnya tidak punya pemilik.
+        // Di luar arena (lihat `jrg_indeks_catat`); yang lama tetap tercatat dan dilepas bersama kepalanya.
         h->indeks = calloc((size_t)n, sizeof(int32_t));
         if (h->indeks == 0) {
             static const char pesan[] = "memori habis";
@@ -194,6 +273,7 @@ static void jrg_peta_indeks(JrgPetaKepala *h, const void *p, int64_t len, int64_
         }
         h->n_indeks = n;
         h->terindeks = 0;
+        jrg_indeks_catat(h, h->indeks);
     }
     for (int64_t i = h->terindeks; i < len; i++) jrg_peta_catat(h, p, i, langkah);
     h->terindeks = len;
@@ -258,8 +338,8 @@ void jrg_dict_rapikan(void *p, int64_t len, int64_t langkah) {
     if (h->terurut) return;
     qsort(p, (size_t)len, (size_t)langkah, jrg_peta_banding_pasangan);
     h->terurut = 1;
-    h->terindeks = 0;
-    h->indeks = 0;
+    // Indeksnya dipakai ulang: diisi lagi dari awal oleh `jrg_peta_indeks` (terindeks > len).
+    if (h->indeks != 0) { memset(h->indeks, 0, (size_t)h->n_indeks * sizeof(int32_t)); h->terindeks = 0; }
 }
 
 // ── nilai bertag: pengurutan ──
@@ -271,17 +351,65 @@ typedef struct {
     union { int64_t i; double f; uint8_t b; int32_t r; JrgStr s; } isi;
 } JrgAny;
 
+// Registri `jawa::` bertag (#1384, `codegen_jawa.rs`): penunjuk kotak di arena disimpan sebagai bilangan, 0 = `nil`.
+int64_t jrg_jawa_kotak(const JrgAny *v) {
+    JrgAny *p = jrg_alloc((int64_t)sizeof *p, 8);
+    memcpy(p, v, sizeof *p);
+    return (int64_t)(intptr_t)p;
+}
+void jrg_jawa_buka(int64_t r, JrgAny *out) {
+    if (r == 0) memset(out, 0, sizeof *out); else memcpy(out, (const JrgAny *)(intptr_t)r, sizeof *out);
+}
+JrgAny *jrg_jawa_daftar(const int64_t *isi, int64_t n) {
+    JrgAny *b = jrg_alloc(jrg_kali(n, (int64_t)sizeof(JrgAny)), 8);
+    for (int64_t i = 0; i < n; i++) jrg_jawa_buka(isi[i], &b[i]);
+    return b;
+}
+
 static const char *const JRG_NAMA_TAG[] = { "nil", "bool", "int", "float", "rune", "string", "array", "dict", "unit" };
+
+// `f128` bertag (tag 14, pola bit di payload): pembanding dan pelebar di `pecahan128.c`, satu satuan terjemahan.
+int jrg_f128_banding(unsigned __int128 a, unsigned __int128 b);
+unsigned __int128 jrg_f128_dari_f64(double d);
+unsigned __int128 jrg_f128_dari_i128(__int128 v);
+__int128 jrg_f128_ke_i128(unsigned __int128 a, int *status);
+// Kata buram `i128` milik modul program (`kata_buram`); tanpa `i128` buram simbolnya tidak ada.
+__attribute__((weak)) int32_t jrg_kata_i128(void);
+static int jrg_any_lebar(const JrgAny *a) { return jrg_kata_i128 && a->tag == jrg_kata_i128(); }
+static __int128 jrg_any_isi_lebar(const JrgAny *a) {
+    const void *p;
+    __int128 n;
+    memcpy(&p, &a->isi, sizeof p);
+    memcpy(&n, p, sizeof n);
+    return n;
+}
+static unsigned __int128 jrg_any_f128(const JrgAny *a) {
+    unsigned __int128 r;
+    if ((a->tag & 255) == 14) { memcpy(&r, &a->isi, sizeof r); return r; }
+    if (jrg_any_lebar(a)) return jrg_f128_dari_i128(jrg_any_isi_lebar(a));
+    return a->tag == 2 ? jrg_f128_dari_i128(a->isi.i) : jrg_f128_dari_f64(a->isi.f);
+}
+// Bulat 128 bit lawan `f128` TEPAT (`f128::urutan_angka`): -1/0/1, 2 NaN. Pembulatan monoton, jadi cuma seri
+// yang dibandingkan lewat potongan bulat `f` (di luar 128 bit: `f` menang kalau positif).
+static int32_t jrg_banding_lebar(__int128 n, unsigned __int128 f) {
+    int32_t r = jrg_f128_banding(jrg_f128_dari_i128(n), f);
+    if (r != 0) return r;
+    int s;
+    __int128 t = jrg_f128_ke_i128(f, &s);
+    if (s != 0) return (f >> 127) ? 1 : -1;
+    return (n > t) - (n < t);
+}
 
 // Golongan yang saling terbanding: 1 angka, 2 bool, 3 rune, 4 teks; 0 tidak terbanding.
 static int jrg_any_golongan(const JrgAny *a) {
     switch (a->tag) {
         case 2: return 1;
-        case 3: return a->isi.f != a->isi.f ? 0 : 1;
+        case 14: return (jrg_any_f128(a) << 1 >> 1) > ((unsigned __int128)0x7fff << 112) ? 0 : 1;  // NaN tak terbanding
+        case 3: case 13: return a->isi.f != a->isi.f ? 0 : 1;  // 13 = `f32`, payload `double` tepatnya
         case 1: return 2;
         case 4: return 3;
         case 5: return 4;
-        default: return 0;
+        default: return jrg_any_lebar(a) ? 1 : 0;
     }
 }
 
@@ -303,6 +431,19 @@ static int jrg_any_banding(const JrgAny *a, const JrgAny *b) {
         case 5: return jrg_peta_banding(a->isi.s.ptr, a->isi.s.len, b->isi.s.ptr, b->isi.s.len);
         default: break;
     }
+    // Bulat 128 bit buram: lawan bulat dibandingkan sebagai `i128`, lawan pecahan TEPAT lewat `f128` (pecahan apa pun
+    // naik ke `f128` tanpa pembulatan).
+    if (jrg_any_lebar(a) || jrg_any_lebar(b)) {
+        int la = jrg_any_lebar(a), lb = jrg_any_lebar(b);
+        if ((la || a->tag == 2) && (lb || b->tag == 2)) {
+            __int128 x = la ? jrg_any_isi_lebar(a) : a->isi.i, y = lb ? jrg_any_isi_lebar(b) : b->isi.i;
+            return (x > y) - (x < y);
+        }
+        int32_t r = la ? jrg_banding_lebar(jrg_any_isi_lebar(a), jrg_any_f128(b)) : -jrg_banding_lebar(jrg_any_isi_lebar(b), jrg_any_f128(a));
+        return r == 2 || r == -2 ? 0 : r;
+    }
+    // Campuran dengan `f128` dinaikkan ke `f128` (aturan telanjang); NaN sudah disaring golongan.
+    if (a->tag == 14 || b->tag == 14) { int32_t r = jrg_f128_banding(jrg_any_f128(a), jrg_any_f128(b)); return r == 2 ? 0 : r; }
     if (a->tag == 2 && b->tag == 2) return (a->isi.i > b->isi.i) - (a->isi.i < b->isi.i);
     if (a->tag == 2) { int32_t r = jrg_banding_if(a->isi.i, b->isi.f); return r == 2 ? 0 : r; }
     if (b->tag == 2) { int32_t r = jrg_banding_if(b->isi.i, a->isi.f); return r == 2 ? 0 : -r; }
@@ -317,7 +458,7 @@ static void jrg_any_tak_sebanding(const char *pola, int64_t pl, const JrgAny *ki
     for (int64_t i = 0; i < pl && n < 480; i++) {
         if (pola[i] == 1 || pola[i] == 2) {
             int32_t t = (pola[i] == 1 ? kiri->tag : kanan->tag) & 255;
-            const char *nama = t <= 8 ? JRG_NAMA_TAG[t] : "nilai";
+            const char *nama = t <= 8 ? JRG_NAMA_TAG[t] : t == 13 ? "f32" : t == 14 ? "f128" : "nilai";
             for (; *nama && n < 500; nama++) pesan[n++] = *nama;
         } else {
             pesan[n++] = pola[i];
@@ -435,6 +576,25 @@ void jrg_slice_tumbuh_umum(JrgSlice *s, const void *isi, int64_t n, int64_t ukur
     s->len = baru;
 }
 
+// Evakuasi larik di field/elemen: saat kembali ke arena utama (fase 2) salinannya diberi kapasitas 2× dan dicatat di
+// tabel di atas, seperti `jrg_evak_salin_kap` untuk lokal. Tanpa itu penambahan pertama sesudahnya menyalin ulang
+// seluruhnya, melewati ambang lagi, dan evakuasi terjadi tiap putaran (`q.isi += [i]` bertag 18 ribu: 3,3 s).
+uint8_t jrg_evak_fase(void);
+const void *jrg_evak_salin_umum(const void *p, int64_t n, int64_t uk) {
+    if (n <= 0 || uk <= 0) return p;
+    if (!jrg_evak_perlu_pindah(p)) { jrg_evak_catat(jrg_kali(n, uk)); return p; }
+    if (jrg_evak_fase() != 2) return jrg_evak_salin(p, jrg_kali(n, uk));
+    int64_t kap = n > 4 ? jrg_kali(n, 2) : 8;
+    void *b = jrg_alloc(jrg_kali(kap, uk), 8);
+    memcpy(b, p, (size_t)(n * uk));
+    JrgKapUmum *k = jrg_kap_cari(b);
+    k->ptr = b;
+    k->kap = kap;
+    k->terisi = n;
+    k->gen = jrg_arena_gen;
+    return b;
+}
+
 // ── nilai bertag: isi array/dict dikenali dari lukisan di bit atas tag ──
 enum { JRG_L_ANY = 1, JRG_L_INT, JRG_L_FLOAT, JRG_L_BOOL, JRG_L_RUNE, JRG_L_STR, JRG_L_SLICE, JRG_L_DICT, JRG_L_BURAM = 15 };
 
@@ -457,7 +617,7 @@ static uint32_t jrg_any_lukis(const JrgAny *a) {
     switch (a->tag & 255) {
         case 1: return JRG_L_BOOL;
         case 2: return JRG_L_INT;
-        case 3: return JRG_L_FLOAT;
+        case 3: case 13: return JRG_L_FLOAT;
         case 4: return JRG_L_RUNE;
         case 5: return JRG_L_STR;
         case 6: return JRG_L_SLICE | isi << 4;
@@ -590,6 +750,144 @@ static void jrg_lukis_salin(void *p0, uint32_t l0) {
 
 void jrg_any_salin(JrgAny *a) { jrg_lukis_salin(a, JRG_L_ANY); }
 
+// Evakuasi pembawa bertag (arena-rancangan E4): penyangga yang lahir sesudah titik pindah lewat `jrg_evak_salin`,
+// isi tipe buram lewat pemilih IR per nomor tipe. Yang tak dikenal (titipan, kotak fungsi jembatan) cuma diperiksa
+// `jrg_evak_cek`: lahir sesudah titik = evakuasi putaran itu batal.
+void jrg_evak_cek(const void *p);
+void jrg_titipan_tandai(void *kotak);
+
+// Daftar kerja penjelajah `Kotak` (tipe rekursif, #1385): `@evak.kotak.N` menunda slot di sini alih-alih memanggil
+// dirinya, dan fase evakuasi mengurasnya — rantai sejuta simpul tidak memakan stack C.
+typedef struct { void (*f)(void *); void *slot; } JrgEvakTunda;
+static JrgEvakTunda *jrg_evak_tunda_isi;
+static int64_t jrg_evak_tunda_n, jrg_evak_tunda_kap;
+void jrg_evak_tunda(void (*f)(void *), void *slot) {
+    if (jrg_evak_tunda_n == jrg_evak_tunda_kap) {
+        int64_t k = jrg_evak_tunda_kap < 64 ? 64 : jrg_evak_tunda_kap * 2;
+        JrgEvakTunda *b = realloc(jrg_evak_tunda_isi, (size_t)k * sizeof *b);
+        if (b == 0) {
+            static const char pesan[] = "memori habis";
+            jrg_panic((const unsigned char *)pesan, (int64_t)(sizeof pesan - 1));
+        }
+        jrg_evak_tunda_isi = b;
+        jrg_evak_tunda_kap = k;
+    }
+    jrg_evak_tunda_isi[jrg_evak_tunda_n].f = f;
+    jrg_evak_tunda_isi[jrg_evak_tunda_n].slot = slot;
+    jrg_evak_tunda_n++;
+}
+void jrg_evak_kuras(void) {
+    while (jrg_evak_tunda_n > 0) {
+        JrgEvakTunda t = jrg_evak_tunda_isi[--jrg_evak_tunda_n];
+        t.f(t.slot);
+    }
+}
+
+// Kotak tangkapan closure yang bisa ditulis lewat nilai fungsi (#1601): rantai di arena, terbaru di depan, jadi yang lahir
+// sesudah titik selalu bersambung di kepala. Isinya diboyong bersama pembawa; kotaknya sendiri tidak pernah pindah.
+typedef struct JrgSel { struct JrgSel *lalu; void (*boyong)(void *); void *kotak; } JrgSel;
+JrgSel *jrg_sel;
+static JrgSel *jrg_sel_dasar;
+void jrg_sel_catat(void *kotak, void (*boyong)(void *)) {
+    JrgSel *s = jrg_alloc((int64_t)sizeof *s, 8);
+    s->lalu = jrg_sel;
+    s->boyong = boyong;
+    s->kotak = kotak;
+    jrg_sel = s;
+}
+// Program berkorutin: rantai dipangkas `jrg_arena_pulih_ke`, jadi jalur pemulihan sebaris di IR dimatikan (#1606).
+extern uint8_t jrg_arena_lantai_ada;
+void jrg_sel_catat_ko(void *kotak, void (*boyong)(void *)) {
+    jrg_arena_lantai_ada = 1;
+    jrg_sel_catat(kotak, boyong);
+}
+void jrg_sel_pulih(uintptr_t kursor, uintptr_t chunk) {
+    while (jrg_sel != 0 && jrg_arena_di_atas((uintptr_t)jrg_sel, kursor, chunk)) jrg_sel = jrg_sel->lalu;
+}
+// Wilayah diadopsi arena bersama: rantainya disambung di depan rantai bersama.
+void jrg_sel_sambung(JrgSel *ekor) {
+    JrgSel **p = &jrg_sel;
+    while (*p != 0) p = &(*p)->lalu;
+    *p = ekor;
+}
+_Bool jrg_evak_dibuang(const void *p);
+void jrg_sel_jelajah(int32_t masuk) {
+    if (masuk) jrg_sel = jrg_sel_dasar;
+    else for (jrg_sel_dasar = jrg_sel; jrg_evak_dibuang(jrg_sel_dasar);) jrg_sel_dasar = jrg_sel_dasar->lalu;
+    for (JrgSel *s = jrg_sel_dasar; s != 0; s = s->lalu) {
+        jrg_evak_catat((int64_t)sizeof *s);
+        s->boyong(s->kotak);
+    }
+}
+
+// Daftar kerja salin-dalam tipe rekursif (#1389): `@salin.tipe.T` menunda kotak di dalamnya alih-alih memanggil
+// dirinya; pintu masuknya menguras. Terpisah dari daftar evakuasi: salinan bisa lahir di mana saja, evakuasi tidak.
+static JrgEvakTunda *jrg_salin_tunda_isi;
+static int64_t jrg_salin_tunda_n, jrg_salin_tunda_kap;
+void jrg_salin_tunda(void (*f)(void *), void *p) {
+    if (jrg_salin_tunda_n == jrg_salin_tunda_kap) {
+        int64_t k = jrg_salin_tunda_kap < 64 ? 64 : jrg_salin_tunda_kap * 2;
+        JrgEvakTunda *b = realloc(jrg_salin_tunda_isi, (size_t)k * sizeof *b);
+        if (b == 0) {
+            static const char pesan[] = "memori habis";
+            jrg_panic((const unsigned char *)pesan, (int64_t)(sizeof pesan - 1));
+        }
+        jrg_salin_tunda_isi = b;
+        jrg_salin_tunda_kap = k;
+    }
+    jrg_salin_tunda_isi[jrg_salin_tunda_n].f = f;
+    jrg_salin_tunda_isi[jrg_salin_tunda_n].slot = p;
+    jrg_salin_tunda_n++;
+}
+void jrg_salin_kuras(void) {
+    while (jrg_salin_tunda_n > 0) {
+        JrgEvakTunda t = jrg_salin_tunda_isi[--jrg_salin_tunda_n];
+        t.f(t.slot);
+    }
+}
+
+void jrg_evak_any(JrgAny *a0, void (*buram)(int32_t, void *)) {
+    JrgLukisDaftar kerja = { 0, 0, 0 };
+    jrg_lukis_dorong(&kerja, 0, JRG_L_ANY, a0, 0);
+    while (kerja.n > 0) {
+        JrgLukisTugas t = kerja.isi[--kerja.n];
+        void *p = t.dst;
+        uint32_t l = t.dari, j = l & 15, e = l >> 4;
+        if (j == JRG_L_ANY) {
+            JrgAny *k = p;
+            switch (k->tag & 255) {
+                case 0: case 1: case 2: case 3: case 4: case 8: case 13: case 14: break;
+                case 5: k->isi.s.ptr = (const char *)jrg_evak_salin(k->isi.s.ptr, k->isi.s.len); break;
+                case 6: case 7: jrg_lukis_dorong(&kerja, 0, jrg_any_lukis(k), &k->isi, 0); break;
+                case 10: buram(k->tag, &k->isi); break;
+                case 9: jrg_titipan_tandai((void *)k->isi.s.ptr); break;
+                default: jrg_evak_cek(k->isi.s.ptr); break;
+            }
+            continue;
+        }
+        if (j == JRG_L_STR) {
+            JrgStr *s = p;
+            s->ptr = (const char *)jrg_evak_salin(s->ptr, s->len);
+            continue;
+        }
+        if (j != JRG_L_SLICE && j != JRG_L_DICT) continue;
+        if ((e & 15) == 0 || (e & 15) == JRG_L_BURAM) { jrg_evak_cek(((JrgSlice *)p)->ptr); continue; }
+        int bersarang = (e & 15) == JRG_L_ANY || (e & 15) == JRG_L_STR || (e & 15) == JRG_L_SLICE || (e & 15) == JRG_L_DICT;
+        if (j == JRG_L_SLICE) {
+            JrgSlice *s = p;
+            int64_t uk = jrg_lukis_ukuran(e);
+            s->ptr = (void *)jrg_evak_salin(s->ptr, s->len * uk);
+            if (bersarang) for (int64_t i = 0; i < s->len; i++) jrg_lukis_dorong(&kerja, 0, e, (char *)s->ptr + i * uk, 0);
+        } else {
+            JrgDict *d = p;
+            int64_t lk = jrg_lukis_langkah(e);
+            jrg_evak_dict(d, lk);
+            if (bersarang) for (int64_t i = 0; i < d->len; i++) jrg_lukis_dorong(&kerja, 0, e, (char *)d->ptr + i * lk + 16, 0);
+        }
+    }
+    free(kerja.isi);
+}
+
 // `v[lo:hi]` atas array di dalam kotak (batasnya sudah diperiksa codegen): ukuran elemen dari lukisan tagnya.
 // 0 kalau isinya tak terlukis (ukurannya tidak diketahui di sini).
 int32_t jrg_potong_bertag(JrgAny *hasil, const JrgAny *v, int64_t lo, int64_t hi) {
@@ -681,7 +979,7 @@ void jrg_any_ubah(const JrgAny *a, int32_t kata, JrgAny *hasil, const char *pola
         if (pola[i] != 1) { pesan[n++] = pola[i]; continue; }
         if (dari != 0) { n = jrg_lukis_nama(dari, pesan, n, 600); continue; }
         int32_t t = a->tag & 255;
-        const char *nama = t <= 8 ? JRG_NAMA_TAG[t] : "nilai";
+        const char *nama = t <= 8 ? JRG_NAMA_TAG[t] : t == 13 ? "f32" : t == 14 ? "f128" : "nilai";
         for (; *nama && n < 600; nama++) pesan[n++] = *nama;
     }
     jrg_panic((const unsigned char *)pesan, n);
@@ -952,7 +1250,22 @@ typedef struct {
     void (*luncur)(void (*)(void *), void *);
     uintptr_t (*id)(void);
     int64_t (*siap_lain)(void);
+    void (*catat)(void *, int64_t);
+    uint8_t (*wil_masuk)(void);
+    void (*wil_tutup)(uint8_t *);
+    void (*wil_lepas)(uint8_t *);
+    int32_t (*layan_tanda)(int32_t);
+    void (*layan_luncur)(void (*)(void *), void *);
+    void (*layan_mulai)(int64_t);
+    void (*layan_akhir)(int64_t, int32_t);
 } JrgKait;
+int32_t jrg_layan_tanda(int32_t);
+void jrg_layan_luncur(void (*)(void *), void *);
+void jrg_layan_mulai(int64_t);
+void jrg_layan_akhir(int64_t, int32_t);
+uint8_t jrg_wil_masuk(void);
+void jrg_wil_tutup(uint8_t *);
+void jrg_wil_lepas(uint8_t *);
 void jrg_ko_serah(void);
 int64_t jrg_ko_lain(void);
 void jrg_ko_spawn(void (*fn)(void *), void *arg);
@@ -969,12 +1282,193 @@ int32_t jrg_buram_ke_bertanda(const JrgAny *a, JrgAny *out) {
     return 1;
 }
 
+// Penerjemah `jrgc` di jembatan (`jrg_jembatan_terjemah_<sidik>`); IR biner berpustaka mendefinisikannya kuat.
+__attribute__((weak)) const void *jrg_terjemah_lain = 0;
+
 __attribute__((weak)) int32_t jrg_jembatan_panggil(const char *, int64_t, const JrgAny *, int64_t, JrgAny *, const JrgKait *);
+void jrg_flush(int32_t);
+// Tampil nilai berulang secara linear (#1396). Di badan `@tampil.tipe.T`, tampilan anak bertipe berulang diganti
+// PENANDA (bita 0xFF — tidak pernah ada di UTF-8 sah — lalu 8 bita nomor) dan anaknya dicatat; di luar badan itu
+// `jrg_tampil_rangkai` mengurai penanda dengan tumpukan eksplisit ke satu penyangga. Dulu tiap tingkat menyalin seluruh
+// tampilan anaknya (kuadratik waktu dan memori) dan memanggil dirinya per simpul (stack habis di rantai dalam).
+typedef JrgStr (*JrgTampilFn)(void *);
+typedef struct { JrgTampilFn fn; void *p; } JrgTampilTunda;
+static JrgTampilTunda *jrg_tampil_daftar;
+static int64_t jrg_tampil_n, jrg_tampil_kap, jrg_tampil_aktif;
+
+JrgStr jrg_tampil_tunda(JrgTampilFn fn, void *p) {
+    if (jrg_tampil_n == jrg_tampil_kap) {
+        int64_t kap = jrg_tampil_kap ? jrg_tampil_kap * 2 : 256;
+        JrgTampilTunda *baru = realloc(jrg_tampil_daftar, (size_t)kap * sizeof *baru);
+        if (!baru) jrg_panic((const unsigned char *)"memori habis", 12);
+        jrg_tampil_daftar = baru;
+        jrg_tampil_kap = kap;
+    }
+    int64_t k = jrg_tampil_n++;
+    jrg_tampil_daftar[k] = (JrgTampilTunda){ fn, p };
+    char *m = jrg_alloc(9, 1);
+    m[0] = (char)0xFF;
+    memcpy(m + 1, &k, 8);
+    return (JrgStr){ m, 9 };
+}
+
+// Dua argumen, bukan `JrgStr` sebagai nilai: C di wasm mengoper struct lewat penunjuk, IR memecahnya (#1544).
+JrgStr jrg_tampil_rangkai(const char *p, int64_t len) {
+    JrgStr s = { p, len };
+    if (memchr(s.ptr, 0xFF, (size_t)s.len) == 0) return s;
+    jrg_tampil_aktif++;
+    size_t kap = (size_t)s.len * 2 + 64, n = 0;
+    char *buf = malloc(kap);
+    typedef struct { JrgStr s; int64_t pos; } Kerja;
+    size_t tk = 64, nt = 0;
+    Kerja *tumpuk = malloc(tk * sizeof *tumpuk);
+    if (!buf || !tumpuk) jrg_panic((const unsigned char *)"memori habis", 12);
+    tumpuk[nt++] = (Kerja){ s, 0 };
+    while (nt > 0) {
+        Kerja *t = &tumpuk[nt - 1];
+        const char *awal = t->s.ptr + t->pos;
+        int64_t sisa = t->s.len - t->pos;
+        const char *m = memchr(awal, 0xFF, (size_t)sisa);
+        int64_t potong = m ? (int64_t)(m - awal) : sisa;
+        if (n + (size_t)potong > kap) {
+            while (n + (size_t)potong > kap) kap *= 2;
+            char *b = realloc(buf, kap);
+            if (!b) jrg_panic((const unsigned char *)"memori habis", 12);
+            buf = b;
+        }
+        memcpy(buf + n, awal, (size_t)potong);
+        n += (size_t)potong;
+        if (!m) { nt--; continue; }
+        int64_t k = -1;
+        if (sisa - potong >= 9) memcpy(&k, m + 1, 8);
+        // Penanda sah cuma nomor yang dicatat `jrg_tampil_tunda` dan belum dipakai; `0xFF` lain (teks bukan UTF-8 dari
+        // luar) disalin apa adanya.
+        if (k < 0 || k >= jrg_tampil_n || jrg_tampil_daftar[k].fn == 0) {
+            if (n + 1 > kap) { kap *= 2; char *b = realloc(buf, kap); if (!b) jrg_panic((const unsigned char *)"memori habis", 12); buf = b; }
+            buf[n++] = (char)0xFF;
+            t->pos += potong + 1;
+            continue;
+        }
+        t->pos += potong + 9;
+        JrgTampilTunda d = jrg_tampil_daftar[k];
+        jrg_tampil_daftar[k].fn = 0;
+        JrgStr anak = d.fn(d.p);
+        if (nt == tk) {
+            tk *= 2;
+            Kerja *b = realloc(tumpuk, tk * sizeof *tumpuk);
+            if (!b) jrg_panic((const unsigned char *)"memori habis", 12);
+            tumpuk = b;
+        }
+        tumpuk[nt++] = (Kerja){ anak, 0 };
+    }
+    free(tumpuk);
+    char *hasil = jrg_alloc((int64_t)n > 0 ? (int64_t)n : 1, 1);
+    memcpy(hasil, buf, n);
+    free(buf);
+    if (--jrg_tampil_aktif == 0) jrg_tampil_n = 0;
+    return (JrgStr){ hasil, (int64_t)n };
+}
+
+// Stack lega (#1396): di bawah alamat ini stack yang sedang dipakai dianggap menipis (0 = tidak diketahui, tidak pernah
+// pindah — WebAssembly). Diisi `jaga_stack.c` untuk utas utama, disimpan per korutin, diganti di tiap segmen.
+uintptr_t jrg_stack_tipis;
 
 __attribute__((weak)) void jrg_jembatan_lepas_titipan(const JrgAny *);
 
+// Kotak titipan (tag 9) dicatat saat lahir dengan cap satu bita di arena nilai (#1382). Pemulihan arena membebaskan
+// yang lahir sesudah titiknya kecuali ditemukan evakuasi di pembawa; yang ditemukan diberi cap baru di atas titik.
+// Cap 0: lahir selama evakuasi, tidak pernah dilepas di sini.
+typedef struct { void *kotak; uintptr_t cap; int64_t bita; } JrgTitipanCatat;
+static JrgTitipanCatat *jrg_titipan_daftar;
+int64_t jrg_titipan_n;
+static int64_t jrg_titipan_kap, jrg_titipan_ulang;
+// Bita titipan yang bisa dilepas pemulihan berikutnya: ikut ambang `jrg_evak_perlu`, karena tinggal di `malloc`.
+int64_t jrg_titipan_bita;
+static void **jrg_titipan_tanda;
+static int64_t jrg_titipan_tanda_n, jrg_titipan_tanda_kap;
+
+static void jrg_titipan_tambah(void *kotak, uintptr_t cap, int64_t bita) {
+    if (jrg_titipan_n == jrg_titipan_kap) {
+        int64_t k = jrg_titipan_kap < 16 ? 16 : jrg_titipan_kap * 2;
+        JrgTitipanCatat *b = realloc(jrg_titipan_daftar, (size_t)k * sizeof *b);
+        if (b == 0) return;
+        jrg_titipan_daftar = b;
+        jrg_titipan_kap = k;
+    }
+    jrg_titipan_daftar[jrg_titipan_n].kotak = kotak;
+    jrg_titipan_daftar[jrg_titipan_n].cap = cap;
+    jrg_titipan_daftar[jrg_titipan_n].bita = bita;
+    jrg_titipan_n++;
+    if (cap != 0) jrg_titipan_bita = jrg_tambah(jrg_titipan_bita, bita);
+}
+
+void jrg_titipan_catat(void *kotak, int64_t bita) {
+    if (kotak == 0) return;
+    jrg_titipan_tambah(kotak, jrg_arena_kursor_kini() == 0 ? 0 : (uintptr_t)jrg_alloc(1, 1), bita);
+}
+
+// Evakuasi fase 1 menemukan kotak ini di pembawa.
+void jrg_titipan_tandai(void *kotak) {
+    if (jrg_titipan_tanda_n == jrg_titipan_tanda_kap) {
+        int64_t k = jrg_titipan_tanda_kap < 16 ? 16 : jrg_titipan_tanda_kap * 2;
+        void **b = realloc(jrg_titipan_tanda, (size_t)k * sizeof *b);
+        if (b == 0) { jrg_titipan_tanda_n = -1; return; }
+        jrg_titipan_tanda = b;
+        jrg_titipan_tanda_kap = k;
+    }
+    if (jrg_titipan_tanda_n >= 0) jrg_titipan_tanda[jrg_titipan_tanda_n++] = kotak;
+}
+
+void jrg_titipan_tanda_kosong(void) { jrg_titipan_tanda_n = 0; }
+
+static int jrg_banding_ptr(const void *a, const void *b) {
+    uintptr_t x = (uintptr_t)*(void *const *)a, y = (uintptr_t)*(void *const *)b;
+    return x < y ? -1 : x > y;
+}
+
+// Sebelum arena dipulihkan ke titik ini (catatan yang lahir sesudahnya berderet di ujung).
+void jrg_titipan_pulih(uintptr_t kursor, uintptr_t chunk) {
+    int64_t i = jrg_titipan_n, tulis;
+    while (i > 0 && jrg_titipan_daftar[i - 1].cap != 0 && jrg_arena_di_atas(jrg_titipan_daftar[i - 1].cap, kursor, chunk)) i--;
+    _Bool tanda_utuh = jrg_titipan_tanda_n >= 0;
+    if (jrg_titipan_tanda_n > 1) qsort(jrg_titipan_tanda, (size_t)jrg_titipan_tanda_n, sizeof(void *), jrg_banding_ptr);
+    tulis = i;
+    for (int64_t j = i; j < jrg_titipan_n; j++) {
+        JrgTitipanCatat c = jrg_titipan_daftar[j];
+        if (c.kotak == 0) continue;
+        // Daftar tanda gagal tumbuh: tidak ada yang dilepas (bocor, tidak pernah gantung).
+        if (!tanda_utuh || (jrg_titipan_tanda_n > 0
+                && bsearch(&c.kotak, jrg_titipan_tanda, (size_t)jrg_titipan_tanda_n, sizeof(void *), jrg_banding_ptr))) {
+            jrg_titipan_daftar[tulis++] = c;
+            continue;
+        }
+        if (jrg_jembatan_lepas_titipan != 0) {
+            JrgAny a = { .tag = 9 };
+            a.isi.s.ptr = c.kotak;
+            jrg_jembatan_lepas_titipan(&a);
+        }
+    }
+    jrg_titipan_ulang = i;
+    jrg_titipan_n = tulis;
+    jrg_titipan_tanda_n = 0;
+    jrg_titipan_bita = 0;
+    for (int64_t j = i; j < tulis; j++) jrg_titipan_bita = jrg_tambah(jrg_titipan_bita, jrg_titipan_daftar[j].bita);
+}
+
+// Sesudah pemulihan: yang selamat diberi cap baru di atas titik, jadi dilepas begitu pembawanya membuangnya.
+void jrg_titipan_sesudah_pulih(void) {
+    for (int64_t j = jrg_titipan_ulang; j < jrg_titipan_n; j++) jrg_titipan_daftar[j].cap = (uintptr_t)jrg_alloc(1, 1);
+    jrg_titipan_ulang = jrg_titipan_n;
+}
+
 // Handle FFI yang terbukti tidak keluar dari bloknya (`codegen_lepas`): kotak titipannya dibebaskan jembatan.
 void jrg_jembatan_lepas(const JrgAny *v) {
+    if (v->tag == 9) {
+        for (int64_t j = jrg_titipan_n - 1; j >= 0; j--)
+            if (jrg_titipan_daftar[j].kotak == (void *)v->isi.s.ptr) { jrg_titipan_daftar[j].kotak = 0; break; }
+        while (jrg_titipan_n > 0 && jrg_titipan_daftar[jrg_titipan_n - 1].kotak == 0) jrg_titipan_n--;
+        if (jrg_titipan_ulang > jrg_titipan_n) jrg_titipan_ulang = jrg_titipan_n;
+    }
     if (jrg_jembatan_lepas_titipan != 0) jrg_jembatan_lepas_titipan(v);
 }
 
@@ -982,11 +1476,24 @@ void jrg_jembatan_lepas(const JrgAny *v) {
 int32_t jrg_jembatan_mini(const char *, int64_t, const JrgAny *, int64_t, JrgAny *);
 
 // Hasil: 0 nilai biasa, 1 `Some`/`Ok`, 2 `None`, 3 `Err`; kegagalan builtinnya menghentikan program.
+static int32_t jembatan_pustaka(const char *nama, int64_t nl, const JrgAny *args, int64_t n, JrgAny *out);
+
 int32_t jrg_jembatan(const char *nama, int64_t nl, const JrgAny *args, int64_t n, JrgAny *out) {
     int32_t m = jrg_jembatan_mini(nama, nl, args, n, out);
     if (m == -1) jrg_panic((const unsigned char *)out->isi.s.ptr, out->isi.s.len);
     if (m != -100) return m;
-    static const JrgKait kait = { jrg_alloc, jrg_dict_tempat, jrg_any_ubah, jrg_buram_jembatan_isi, jrg_ko_serah, jrg_ko_lain, jrg_ko_spawn, jrg_ko_aktor, jrg_ko_siap_lain };
+    return jembatan_pustaka(nama, nl, args, n, out);
+}
+
+// Pertanyaan atas nilai titipan (tag 9: `::tampil`, `::typeof`, `::sama`, `::field`) — titipan cuma lahir dari pustaka,
+// jadi jembatan mini dilewati dan tidak ikut tertaut di program yang cuma MUNGKIN memegang titipan (`dict_ops` 901 KB).
+int32_t jrg_jembatan_titipan(const char *nama, int64_t nl, const JrgAny *args, int64_t n, JrgAny *out) {
+    return jembatan_pustaka(nama, nl, args, n, out);
+}
+
+static int32_t jembatan_pustaka(const char *nama, int64_t nl, const JrgAny *args, int64_t n, JrgAny *out) {
+    static const JrgKait kait = { jrg_alloc, jrg_dict_tempat, jrg_any_ubah, jrg_buram_jembatan_isi, jrg_ko_serah, jrg_ko_lain, jrg_ko_spawn, jrg_ko_aktor, jrg_ko_siap_lain, jrg_titipan_catat,
+        jrg_wil_masuk, jrg_wil_tutup, jrg_wil_lepas, jrg_layan_tanda, jrg_layan_luncur, jrg_layan_mulai, jrg_layan_akhir };
     // Pustakanya tidak ditautkan: cuma kernel `--bebas` yang sampai di sini, lewat jembatan CADANGAN (mis.
     // `json::stringify` atas wadah berisi `any` yang ternyata memuat struct) — biner biasa selalu menautkannya.
     if (jrg_jembatan_panggil == 0) {
@@ -999,6 +1506,7 @@ int32_t jrg_jembatan(const char *nama, int64_t nl, const JrgAny *args, int64_t n
         memcpy(pesan + n, akhir, sizeof akhir - 1); n += sizeof akhir - 1;
         jrg_panic((const unsigned char *)pesan, n);
     }
+    jrg_flush(0);  // builtin jembatan menulis lewat `host` milik `jrgc` (langsung): penampung runtime dikuras dulu
     int32_t r = jrg_jembatan_panggil(nama, nl, args, n, out, &kait);
     if (r < 0) jrg_panic((const unsigned char *)out->isi.s.ptr, out->isi.s.len);
     return r;
@@ -1015,6 +1523,11 @@ int32_t jrg_jembatan(const char *nama, int64_t nl, const JrgAny *args, int64_t n
 #include <unistd.h>
 #if defined(__APPLE__) || defined(__ANDROID__)
 #include <sys/random.h>
+#endif
+#if defined(__ANDROID__) && __ANDROID_API__ < 28
+// bionic baru punya `getentropy` sejak API 28; Termux menyasar 24 dan APK 26. Runtime Rust memakai yang ini juga.
+// Harus `hidden`: `arc4random_buf` milik bionic memanggil `getentropy`, jadi kalau diekspor keduanya berputar selamanya.
+__attribute__((visibility("hidden"))) int getentropy(void *b, size_t n) { arc4random_buf(b, n); return 0; }
 #endif
 
 int64_t jrg_lebar_kode(uint32_t cp);   // `lebar.c`
@@ -1192,8 +1705,9 @@ int64_t jrg_re_os(const char *ap, int64_t an, const char *bp, int64_t bn, int64_
 
 int64_t jrg_os(int32_t op, const char *ap, int64_t an, const char *bp, int64_t bn, int64_t i, JrgStr *out) {
     jrg_os_teks(out, 0, 0);
-    // NUL memotong teks di C: `a.txt\0.jrg` dulu jadi `a.txt`. Acuan menolaknya, jadi di sini juga (-100001).
-    if ((an > 0 && memchr(ap, 0, (size_t)an)) || (op == 10 && bn > 0 && memchr(bp, 0, (size_t)bn))) return -100001;
+    // NUL memotong teks di C: `a.txt\0.jrg` dulu jadi `a.txt`. Acuan menolaknya, jadi di sini juga (-100001). `re::` dan
+    // `crypto::` (30/31) menerima irisan berpanjang, jadi NUL di sana data biasa (AGI-20261203-08).
+    if ((op != 30 && op != 31 && an > 0 && memchr(ap, 0, (size_t)an)) || (op == 10 && bn > 0 && memchr(bp, 0, (size_t)bn))) return -100001;
     char *a = jrg_os_cstr(ap, an);
     struct stat st;
     switch (op) {
@@ -1306,6 +1820,22 @@ int64_t jrg_os(int32_t op, const char *ap, int64_t an, const char *bp, int64_t b
             clock_gettime(CLOCK_MONOTONIC, &ts);
             return (int64_t)ts.tv_sec * 1000000 + ts.tv_nsec / 1000;
         }
+        case 34: {  // jalur asli (`std::fs::canonicalize`), 1 kalau folder — `fs::safe_join` di jembatan mini
+#if defined(__wasi__)
+            return -ENOSYS;
+#else
+            char *t = realpath(a, 0);
+            if (t == 0) return -errno;
+            int dir = stat(t, &st) == 0 && S_ISDIR(st.st_mode);
+            int64_t tn = (int64_t)strlen(t);
+            char *salin = jrg_alloc(tn > 0 ? tn : 1, 1);
+            memcpy(salin, t, (size_t)tn);
+            free(t);
+            jrg_os_teks(out, salin, tn);
+            return dir;
+#endif
+        }
+        case 35: return lstat(a, &st) != 0 ? -errno : S_ISLNK(st.st_mode) ? 1 : 0;   // ada, dan tautan simbolik?
         case 17: {  // folder kerja
             char *buf = jrg_alloc(4096, 1);
             if (getcwd(buf, 4096) == 0) return -errno;
@@ -1378,9 +1908,13 @@ int64_t jrg_os(int32_t op, const char *ap, int64_t an, const char *bp, int64_t b
             unsigned char *b = malloc(i > 0 ? (size_t)i : 1);
             char *h = jrg_alloc(i * 2 + 1, 1);
             if (!b) return -ENOMEM;
+#if defined(__ANDROID__)
+            arc4random_buf(b, (size_t)i);   // header Android baru punya `getentropy` di API 28; clang Termux menyasar 24
+#else
             for (int64_t k = 0; k < i; k += 256) {
                 if (getentropy(b + k, (size_t)(i - k < 256 ? i - k : 256)) != 0) { int e = errno; free(b); return -e; }
             }
+#endif
             for (int64_t k = 0; k < i; k++) { h[2 * k] = "0123456789abcdef"[b[k] >> 4]; h[2 * k + 1] = "0123456789abcdef"[b[k] & 15]; }
             free(b);
             jrg_os_teks(out, h, i * 2);

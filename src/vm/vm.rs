@@ -206,6 +206,14 @@ pub(crate) struct PilihVm {
 }
 
 impl Vm {
+    /// Span instruksi `Call` di bingkai pemanggil (bingkai kedua dari atas), kalau ada.
+    pub(crate) fn span_situs_panggil(&self) -> Option<crate::lexer::Span> {
+        let n = self.frames.len();
+        let fr = self.frames.get(n.checked_sub(2)?)?;
+        let ix = fr.func.chunk.code.get(fr.ip.checked_sub(1)?)?.span;
+        if ix == 0 { None } else { fr.func.chunk.spans.get(ix as usize).copied() }
+    }
+
     /// Tarik tawaran `select` dari semua kanalnya (lengan berhasil, galat, atau `default`).
     pub(crate) fn pilih_selesai(&mut self) {
         if let Some(p) = self.pilih.take() { for c in &p.kanal { c.tarik_tawaran(&p.t); } }
@@ -391,14 +399,14 @@ impl Vm {
         ))
     }
 
-    /// `sort_by`: pembanding buatan pemakai, lewat sisip biner BERSAMA.
+    /// `sort_by`: pembanding buatan pemakai, lewat urut gabung BERSAMA.
     pub(crate) fn urut_dgn_pembanding(
         &mut self,
         items: Vec<VmValue>,
         f: VmValue,
         sp: Option<crate::lexer::Span>,
     ) -> VmResult<Vec<VmValue>> {
-        crate::interpreter::urut_sisip_biner(items, |item, pembanding| {
+        crate::interpreter::urut_pembanding(items, |item, pembanding| {
             match self.call_value_immediate_n(&f, [item.clone(), pembanding.clone()])? {
                 VmValue::Int(n) => Ok(n),
                 VmValue::Float(x) => Ok(if x < 0.0 { -1 } else if x > 0.0 { 1 } else { 0 }),
@@ -897,6 +905,8 @@ pub(crate) fn ubah_bulat(
     let n = match v {
         Some(Int(n))   => k::cek_muat(*n, nama, lebar)?,
         Some(Float(f)) => k::float_ke_bulat(*f, nama, lebar)?,
+        Some(F32(f))   => k::float_ke_bulat(*f as f64, nama, lebar)?,
+        Some(F128(x))  => crate::f128::ke_bulat(*x, nama, lebar)?,
         Some(Bool(b))  => *b as i128,
         // Rune ke bilangan bulat memberi kode karakternya, sama seperti interpreter.
         Some(Rune(c))  => k::cek_muat_asli(*c as i128, nama, lebar, || c.to_string())?,

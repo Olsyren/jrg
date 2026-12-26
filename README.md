@@ -1,9 +1,13 @@
 <p align="center">
-  <img src=".github/banner.jpg" alt="JRG++ — JawaRustGo++" width="720">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset=".github/banner-malam.webp">
+    <source media="(prefers-reduced-motion: reduce)" srcset=".github/banner-siang-diam.webp">
+    <img src=".github/banner-siang.webp" alt="JRG++" width="720">
+  </picture>
 </p>
 
 <p align="center">
-  Bahasa pemrograman dengan pesan galat berbahasa Indonesia.<br>
+  Bahasa pemrograman yang menunjukkan jalan keluar dari galat.<br>
   <a href="https://jrg-lang.org/web_dokumentasi/index.html">Dokumentasi</a> ·
   <a href="https://jrg-lang.org/matematika_x_jrg/index.html">Matematika × JRG</a> ·
   <a href="https://jrg-lang.org/web_dokumentasi/pasang.html">Pasang</a> ·
@@ -13,8 +17,8 @@
 ---
 
 **JawaRustGo++** (JRG) adalah bahasa pemrograman yang ditulis dengan Rust. Bentuk kodenya mirip Rust dan Go, diketik
-dinamis, dan berkasnya berakhiran `.jrg`. Satu program bisa dijalankan lewat interpreter, mesin virtual bytecode, atau
-dikompilasi jadi program native lewat LLVM, dan ketiganya memberi hasil yang sama.
+dinamis, dan berkasnya berakhiran `.jrg`. Satu program bisa dijalankan lewat enam mesin dengan hasil yang sama:
+interpreter, mesin virtual bytecode, JIT, kode native lewat LLVM, WebAssembly, dan bare metal (tanpa sistem operasi).
 
 ```jrg
 struct Murid { pub nama: string, pub nilai: int }
@@ -39,7 +43,8 @@ Citra lulus dengan 85
 rata-rata kelas: 85
 ```
 
-Kalau ada yang salah, pesannya menyebut apa, di mana, dan biasanya jalan keluarnya:
+Kalau ada yang salah, pesannya menyebut apa, di mana, dan biasanya jalan keluarnya. Awalnya berbahasa Inggris, dan jadi
+bahasa Indonesia dengan `jrgm language id`:
 
 ```console
 error: index [3] di luar batas — array ini isinya 3 elemen (index valid: 0..2, atau -1..-3 kalau mau hitung dari belakang)
@@ -47,6 +52,7 @@ error: index [3] di luar batas — array ini isinya 3 elemen (index valid: 0..2,
   |
 2 | wok(harga[3])
   |     ^^^^^^^^
+  |
 ```
 
 ## Pasang
@@ -58,6 +64,12 @@ macOS, dan Termux:
 curl -fsSL https://raw.githubusercontent.com/Olsyren/jrg/main/rilis/pasang.sh | sh
 ```
 
+Di Windows, lewat PowerShell:
+
+```powershell
+irm https://raw.githubusercontent.com/Olsyren/jrg/main/rilis/pasang.ps1 | iex
+```
+
 Atau bangun sendiri (butuh [Rust](https://rustup.rs); di Termux: `pkg install rust`):
 
 ```sh
@@ -66,7 +78,7 @@ cd jrg
 cargo build --release      # di HP atau mesin kecil: cargo build --release -j 1
 ```
 
-Hasilnya dua program, `jrgc` dan `jrgm`:
+Yang dipakai sehari-hari dua program, `jrgc` dan `jrgm`:
 
 ```sh
 jrgc halo.jrg              # jalankan
@@ -82,17 +94,21 @@ jrgm test                  # jalankan tes
 jrgm apk                   # bungkus jadi aplikasi Android
 ```
 
+Dua mesin lain dijalankan dari sumber JRG dan butuh perkakas tambahan: `--emit-wasm` (WebAssembly) memakai `clang`,
+wasi-sdk, dan Node, sedangkan `--bebas` (bare metal) memakai Linux x86_64 dan QEMU.
+
 ## Isinya
 
 - **Bahasa:** struct dengan pewarisan, enum dengan data, trait, generik, closure, pola lengkap di `match`/`let`/`for`,
   `Option` dan `Result` dengan `?` dan `??`, operator buatan sendiri, goroutine dan channel.
 - **Nilai tidak pernah berbagi.** Menyalin, mengoper, dan mengembalikan selalu menghasilkan salinan (yang baru benar-benar
   dibuat saat ada yang menulis), jadi tidak ada pengumpul sampah.
-- **Pustaka:** 864 fungsi bawaan (teks, koleksi, berkas, JSON, regex, kripto, HTTP/HTTPS, server web dengan WebSocket,
-  SQLite, kanvas, suara, numerik), 37 modul `std/` yang ditulis dalam JRG, dan mesin game 2D.
+- **Pustaka:** 955 fungsi bawaan (teks, koleksi, berkas, JSON, regex, kripto, HTTP/HTTPS, server web dengan WebSocket,
+  SQLite, kanvas, suara, numerik), 58 modul `std/` yang ditulis dalam JRG, dan mesin game 2D.
 - **Bahasa lain:** C, C++, Rust, Go, Python, JavaScript, PHP, Lua, Java, Kotlin, .NET, dan WebAssembly.
 - **Perkakas:** pengelola proyek dengan tes, format, lint, dan dependensi lewat git; server bahasa (LSP); pembungkus
-  APK Android; dan [JRG IDE](https://jrg-lang.org/web_dokumentasi/editor.html) untuk peramban dan HP.
+  APK Android; dan [JRG IDE++](https://github.com/Olsyren/jrg-ide), penyunting kode untuk Android, Linux, macOS, dan
+  Windows.
 
 ## Belajar
 
@@ -118,11 +134,11 @@ nilai yang tampak masuk akal; dan program yang jalan di dua mesin harus mencetak
 
 ## Status
 
-Versi **0.6.5**. Interpreter dan VM menjalankan seluruh bahasa, `--jit` menjalankannya juga sambil mengompilasi bagian
-yang panas ke kode mesin; backend LLVM menjalankan semua uji konformans tapi belum seluruh bahasa, dan sejak 0.6.5
-jadi mesin utama yang dikembangkan lebih dulu. Selama `0.x`,
-perubahan yang memutus program lama masih mungkin dan selalu dicatat di
-[CHANGELOG](CHANGELOG.md). Daftar yang belum jadi ada di [Yang belum jadi](https://jrg-lang.org/web_dokumentasi/batasan.html).
+Versi **0.7.0**. Interpreter dan VM menjalankan seluruh bahasa, `--jit` menjalankannya juga (kecuali `f128`) sambil
+mengompilasi bagian yang panas ke kode mesin; backend LLVM menjalankan semua uji konformans tapi belum seluruh bahasa,
+dan sejak 0.6.5 jadi mesin utama yang dikembangkan lebih dulu. Selama `0.x`, perubahan yang memutus program lama masih
+mungkin dan selalu dicatat di [CHANGELOG](CHANGELOG.md). Daftar yang belum jadi ada di
+[Yang belum jadi](https://jrg-lang.org/web_dokumentasi/batasan.html).
 
 ## Lisensi
 

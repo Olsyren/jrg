@@ -116,8 +116,8 @@ fn jalankan_keluaran_penuh(src: &str, pakai_vm: bool) -> String {
     )
 }
 
-/// Program yang arti dan keluarannya WAJIB sama di kedua backend — dan di LLVM, kalau
-/// LLVM menjalankannya (`tests/llvm_parity.rs`).
+// Program yang arti dan keluarannya WAJIB sama di kedua backend — dan di LLVM, kalau
+// LLVM menjalankannya (`tests/llvm_parity.rs`).
 include!("bersama/paritas.rs");
 
 /// Konstruksi yang MEMANG masih berbeda arti antar-backend, dan sudah
@@ -175,6 +175,16 @@ fn konformans_semantik_nilai_jalan_di_dua_backend() {
 
 /// Program yang WAJIB ditolak oleh KEDUA backend, dengan alasan yang sama.
 const DITOLAK_DUA_BACKEND: &[(&str, &str, &str, &str)] = &[
+    // Temuan Bayu 2026-12-14: deret tetap dulu menjawab `NaN` tanpa suara.
+    ("dok::stat_correlation atas deret tetap", "package main\npub fn main() {\n wok(\"a\")\n wok(dok::stat_correlation([1, 2, 3], [2, 2, 2]))\n}\n", "deret ke-2 tetap (semua nilainya sama), korelasi tidak terdefinisi", "deret ke-2 tetap (semua nilainya sama), korelasi tidak terdefinisi"),
+    ("dok::stat_linreg atas x yang semuanya sama", "package main\npub fn main() {\n wok(\"a\")\n wok(dok::stat_linreg([4, 4, 4], [1, 2, 3]))\n}\n", "semua nilai x sama, garis regresinya tidak terdefinisi", "semua nilai x sama, garis regresinya tidak terdefinisi"),
+    // Statistik dihitung di `float`: atas `f128` digitnya akan hilang, jadi ditolak (2026-12-13).
+    ("statistik atas f128 ditolak, bukan disempitkan",
+     "package main\npub fn main() {\n let zs: []f128 = [0.1, 0.2]\n wok(arr::mean(zs))\n}\n",
+     "`arr::mean` belum ada untuk `f128`", "`arr::mean` belum ada untuk `f128`"),
+    ("median atas f128 ditolak, bukan disempitkan",
+     "package main\npub fn main() {\n let zs: []f128 = [0.1, 0.2]\n wok(arr::median(zs))\n}\n",
+     "`arr::median` belum ada untuk `f128`", "`arr::median` belum ada untuk `f128`"),
     // AGI-20261202-01: `spawn |x|` atas nama yang belum ada (interpreter dulu menjalankannya dengan `nil`).
     ("spawn menangkap nama yang belum ada", "package main\npub fn main() {\n    spawn |hantu| { wok(hantu) }\n}\n",
      "`hantu` belum ada di sini", "spawn tidak bisa menangkap local `hantu`"),
@@ -285,6 +295,13 @@ const DITOLAK_DUA_BACKEND: &[(&str, &str, &str, &str)] = &[
     ("var dan := lokal bernama varian milik berkas (keputusan 2026-11-15, satu aturan untuk semua deklarasi lokal)",
      "package main\nenum E { A, B(int) }\npub fn main() { var A = 5\n B := 7\n wok(A, B) }\n",
      "`A` sudah jadi nama varian `E::A` di berkas ini, sekarang sebagai `var`", "`B` sudah jadi nama varian `E::B` di berkas ini, sekarang sebagai `:=`"),
+    // AGI-20261215-07: nama varian lewat pola bongkar (`let (A, y)`, `y, A := ..`) dulu lolos dan membayangi variannya.
+    ("let bongkar tuple bernama varian", "package main\nenum E { A(int), B }\npub fn main() { let (A, y) = (10, 20)\n wok(A, y) }\n",
+     "`A` sudah jadi nama varian `E::A` di berkas ini, sekarang sebagai `let`", "`A` sudah jadi nama varian `E::A` di berkas ini, sekarang sebagai `let`"),
+    (":= jamak bernama varian", "package main\nenum E { A(int), B }\npub fn main() { y, A := (20, 10)\n wok(A, y) }\n",
+     "`A` sudah jadi nama varian `E::A` di berkas ini, sekarang sebagai `:=`", "`A` sudah jadi nama varian `E::A` di berkas ini, sekarang sebagai `:=`"),
+    ("let-else mengikat nama varian ber-payload", "package main\nenum E { A(int), B }\npub fn main() { let Some(A) = Some(1) else { return }\n wok(A) }\n",
+     "`A` sudah jadi nama varian `E::A` di berkas ini, sekarang sebagai `let`", "`A` sudah jadi nama varian `E::A` di berkas ini, sekarang sebagai `let`"),
     // `jalur = arr::push(jalur, x)` di jalur field tumbuh di tempat; yang bukan array tetap ditolak `arr::push` —
     // method `push` milik struct pemakai di tempat itu TIDAK boleh tersambar oleh jalan lambatnya.
     ("arr::push di jalur field atas struct ber-method push",
@@ -2080,6 +2097,496 @@ pub fn main() { wok(dok::cookie_set(dok::text("a"), "s", "x", {"same_site": "Lax
 
 ];
 
+/// Rencana pecahan P2b-1: `f32` sungguhan di interpreter dan VM di bawah `JRG_F32=1` — `as f32` (N6), aritmetika (A),
+/// `math::` (M), banding, tampil terpendek, JSON. Tanpa sakelar perilaku lama tetap. Dua mesin, jawaban dipatok.
+#[test]
+fn f32_sungguhan_di_interpreter_dan_vm() {
+    const SRC: &str = r#"package main
+pub fn main() {
+    let a = 0.1 as f32
+    let b = 16777216 as f32
+    wok(a, typeof(a), b + (1 as f32), b + 1, a + (0.2 as f32), typeof(a + (0.2 as f32)))
+    wok(a * 3, typeof(a * 3), a == (0.1 as f32), a < 0.2, -a, a as int, a as float)
+    wok(math::sqrt(2 as f32), typeof(math::sqrt(2 as f32)), math::sqrt(2.0))
+    wok([a, 1.5, 0], [3 as f32, 1 as f32, 2 as f32].sort(), "x" + str(a))
+    wok(json::stringify([a, 2 as f32]), a > 0.0, (0 as f32) == 0, typeof(0.0 as f32))
+    wok("1e40" as f32, (16777217 as f32) as int, 2.5 as f32 % 2)
+}
+"#;
+    const NYALA: &str = "0.1 f32 16777216.0 16777216.0 0.3 f32\n0.3 f32 true true -0.1 0 0.10000000149011612\n1.4142135 f32 1.4142135623730951\n[0.1, 1.5, 0] [1.0, 2.0, 3.0] x0.1\n[0.1,2.0] true true f32\ninf 16777216 0.5";
+    const MATI: &str = "0.1 float 16777217.0 16777217.0 0.30000000000000004 float\n0.30000000000000004 float true true -0.1 0 0.1\n1.4142135623730951 float 1.4142135623730951\n[0.1, 1.5, 0] [1.0, 2.0, 3.0] x0.1\n[0.1,2.0] true true float\n10000000000000000303786028427003666890752.0 16777217 0.5";
+    let jalan = |vm: bool, src: &str, nyala: bool| {
+        let dir = crate::bersama::dir_unik("jrg-f32");
+        std::fs::create_dir_all(&dir).expect("bikin dir sementara");
+        let file = dir.join("uji.jrg");
+        std::fs::write(&file, src).expect("tulis sumber");
+        let mut cmd = Command::new(jrgc());
+        cmd.arg(&file);
+        if vm { cmd.arg("--vm"); }
+        if nyala { cmd.env("JRG_F32", "1"); } else { cmd.env("JRG_F32", "0"); }
+        let out = jalankan_berbatas(cmd);
+        let _ = std::fs::remove_dir_all(&dir);
+        String::from_utf8_lossy(&out.stdout).trim().to_string()
+    };
+    for vm in [false, true] {
+        assert_eq!(jalan(vm, SRC, true), NYALA, "JRG_F32=1, vm={}", vm);
+        assert_eq!(jalan(vm, SRC, false), MATI, "tanpa sakelar, vm={}", vm);
+        // Aturan L: literal berpasangan `f32` dibulatkan dari teksnya, juga di kiri, bertanda, dan di bandingan
+        // (VM: opcode `LiteralF32`, cuma dipancarkan di bawah sakelar). Sama dengan LLVM P2a.
+        assert_eq!(jalan(vm, LITERAL, true), "0.3 f32 0.3 true true -0.15 0.30000000000000004 float\n1.1000000014901161 float 16777216.0 f32",
+            "aturan L, vm={}", vm);
+        // N1 (`let`/`var`/`const`, larik/tuple/`Option`), N3 (parameter), N4 (kembalian: `return`, ekor, `= ekspr`);
+        // identik dengan LLVM P2a selama yang masuk titik N pecahan.
+        assert_eq!(jalan(vm, TITIK_N, true), "0.1 f32 16777216.0 f32 300000000549775575777803994281145270272.0 [0.1, 1.0, 2.5] f32 (0.7, 3) f32 Option::Some(1.1)\n0.3 f32 1.5 0.2 f32 [0.1, 0.2, 7.0] f32\n0.1 float",
+            "titik N, vm={}", vm);
+        // Keputusan Agus 2026-12-08: bulat di titik N `f32` diterima kalau TEPAT (jadi `f32`), selain itu gagal keras
+        // (`16777217`, baris terakhir tidak tercetak); literal argumen dibulatkan dari TEKSNYA, juga lewat nilai fungsi.
+        assert_eq!(jalan(vm, BULAT_F32, true), "7.0 f32 [1.0, 2.5, 16777216.0] 3.0 f32\ntrue true", "bulat dan argumen, vm={}", vm);
+        // N2: penugasan ulang ke tempat beranotasi `f32` (nama, gabungan, elemen, field tuple, tangkapan closure,
+        // bayangan `for` tidak ikut), keluaran sama dengan LLVM.
+        assert_eq!(jalan(vm, N2_F32, true), "0.1 f32\n0.2 f32\n0.3 f32\n[0.1, 1.6] f32 f32\n(0.1, 2) f32\n0.2 f32\n0 int\n7.0 f32",
+            "N2, vm={}", vm);
+        // N5: field struct beranotasi `f32` — literal, default, warisan, tulis field biasa dan gabungan.
+        assert_eq!(jalan(vm, N5_F32, true), "false f32 0.1 f32\n0.1 f32 [0.1, 2.0] f32\nf32 false\n0.2 f32\n1.0 f32 0.25 f32",
+            "N5, vm={}", vm);
+        // Pola literal adalah uji `==`: literal pecahan lawan nilai `f32` ikut aturan L (juga di dalam pola larik).
+        assert_eq!(jalan(vm, POLA_F32, true), "sepersepuluh dua sepersepuluh lain\nlarik cocok", "pola, vm={}", vm);
+        // Closure beranotasi `f32`: parameter (literal argumen dari teks), kembalian, callback HOF.
+        assert_eq!(jalan(vm, CLOSURE_F32, true), "0.1 f32 true\n0.2 f32\n3.0 f32\n[0.33333334, 0.6666667] f32",
+            "closure, vm={}", vm);
+        // Tempat beranotasi `float` MELEBARKAN `f32` (keputusan Agus 2026-12-09); bulat di sana tetap bulat (KEPUTUSAN-1).
+        assert_eq!(jalan(vm, LEBAR_F32, true), "0.10000000149011612 float\n0.10000000149011612 float 0.10000000149011612 float\n\
+0.10000000149011612 float\n[0.10000000149011612, 2.0, 3] float int\n0.10000000149011612 float\n0.10000000149011612 float",
+            "pelebaran, vm={}", vm);
+        // `dict<K, f32>`: nilainya menyempit saat diikat dan saat ditulis lewat indeks.
+        assert_eq!(jalan(vm, DICT_F32, true), "dict {a: 0.1, b: 2.5} f32\nf32 false", "dict, vm={}", vm);
+        // N5 payload: varian tuple, varian ber-field, konstruktor sebagai nilai.
+        assert_eq!(jalan(vm, ENUM_F32, true), "0.1 f32 0.1 f32 3 f32\n0.1 f32", "enum, vm={}", vm);
+        // FFI: `f32` menyeberang ke `extern "C"` (dilebarkan tepat) dan kembalian beranotasi `f32` adalah titik N4 —
+        // sama dengan LLVM (`examples/ffi_f32_demo.jrg`). Dulu acuan menolak argumen `f32` dan mengembalikan `float`.
+        if std::path::Path::new("/lib/x86_64-linux-gnu/libm.so.6").exists() || std::path::Path::new("/usr/lib/libm.so.6").exists() {
+            assert_eq!(jalan(vm, FFI_F32, true), "1.4142135 f32 0.3162277683729184 float", "ffi, vm={}", vm);
+        }
+    }
+}
+const FFI_F32: &str = r#"package main
+extern "C" "libm.so.6" {
+    fn sqrtf(x: f32) -> f32
+    fn sqrt(x: f64) -> f64
+}
+pub fn main() {
+    let x: f32 = 2.0
+    let y = 0.1 as f32
+    wok(sqrtf(x)?, typeof(sqrtf(x)?), sqrt(y)?, typeof(sqrt(y)?))
+}
+"#;
+const ENUM_F32: &str = r#"package main
+enum E { A(f32), B { x: f32 }, C(int, f32) }
+fn nilai(e: E) -> string {
+    match e { E::A(v) => str(v) + " " + typeof(v), E::B { x } => str(x) + " " + typeof(x), E::C(n, v) => str(n) + " " + typeof(v) }
+}
+pub fn main() {
+    let d = 0.1
+    wok(nilai(E::A(d)), nilai(E::B { x: d }), nilai(E::C(3, 1)))
+    let f = E::A
+    wok(nilai(f(d)))
+    wok(nilai(E::A(16777217)))
+}
+"#;
+const DICT_F32: &str = r#"package main
+pub fn main() {
+    let d = 0.1
+    let m: dict<string, f32> = {"a": d, "b": 2.5}
+    wok(m, typeof(m["a"]))
+    var n: dict<string, f32> = {"x": 1.0}
+    n["y"] = d
+    wok(typeof(n["y"]), n["y"] == d)
+}
+"#;
+const LEBAR_F32: &str = r#"package main
+struct P { pub q: float }
+fn lebar(x: f32) -> float { x }
+fn ambil(x: float) -> string { str(x) + " " + typeof(x) }
+pub fn main() {
+    let a: f32 = 0.1
+    wok(lebar(a), typeof(lebar(a)))
+    let y: float = a
+    wok(y, typeof(y), ambil(a))
+    var z: float = 1.5
+    z = a
+    wok(z, typeof(z))
+    let xs: []float = [a, 2.0, 3]
+    wok(xs, typeof(xs[0]), typeof(xs[2]))
+    wok(P { q: a }.q, typeof(P { q: a }.q))
+    let g = |x: f32| -> float { x }
+    wok(g(0.1), typeof(g(0.1)))
+}
+"#;
+const CLOSURE_F32: &str = r#"package main
+pub fn main() {
+    let f = |x: f32| x
+    wok(f(0.1), typeof(f(0.1)), f(1.0000000596046447753906250001) == 1.0000001192092896)
+    let g = |x: float| -> f32 { x * 2.0 }
+    wok(g(0.1), typeof(g(0.1)))
+    let h = |x: f32| -> f32 { return x + 1 }
+    wok(h(2), typeof(h(2)))
+    wok([1.0, 2.0].map(|x: f32| x / 3), typeof([1.0].map(|x: f32| x)[0]))
+    wok(f(16777217))
+}
+"#;
+const POLA_F32: &str = r#"package main
+fn jenis(a) -> string {
+    match a {
+        0.1 => "sepersepuluh",
+        2 => "dua",
+        _ => "lain",
+    }
+}
+pub fn main() {
+    let a: f32 = 0.1
+    let b: f32 = 2.0
+    wok(jenis(a), jenis(b), jenis(0.1), jenis(0.1 as f32 + 1.0))
+    let xs: []f32 = [0.1]
+    match xs { [0.1] => wok("larik cocok"), _ => wok("larik tidak") }
+}
+"#;
+const N5_F32: &str = r#"package main
+struct T { pub v: f32, pub n: int, pub xs: []f32 = [1.5] }
+struct U: T { pub w: f32 = 0.25 }
+pub fn main() {
+    let d = 0.1
+    let t = T { v: d, n: 3 }
+    wok(t.v == d, typeof(t.v), t.v, typeof(t.xs[0]))
+    var p = T { v: 0.1, n: 2, xs: [d, 2] }
+    wok(p.v, typeof(p.v), p.xs, typeof(p.xs[1]))
+    p.v = d
+    wok(typeof(p.v), p.v == d)
+    p.v += d
+    wok(p.v, typeof(p.v))
+    let u = U { v: 1, n: 0 }
+    wok(u.v, typeof(u.v), u.w, typeof(u.w))
+    p.v = 16777217
+    wok("tidak sampai")
+}
+"#;
+const N2_F32: &str = r#"package main
+pub fn main() {
+    var b: f32 = 1.0
+    let d = 0.1
+    b = d
+    wok(b, typeof(b))
+    b += d
+    wok(b, typeof(b))
+    b = 0.1
+    b *= 3.0
+    wok(b, typeof(b))
+    var xs: []f32 = [0.5, 1.5]
+    xs[0] = d
+    xs[1] += 0.1
+    wok(xs, typeof(xs[0]), typeof(xs[1]))
+    var t: (f32, int) = (1.0, 2)
+    t.0 = d
+    wok(t, typeof(t.0))
+    let tambah = || { b = 0.2 }
+    tambah()
+    wok(b, typeof(b))
+    for b in [0.3] { wok(b, typeof(b)) }
+    var n: f32 = 1.0
+    n = 7
+    wok(n, typeof(n))
+    n = 16777217
+    wok("tidak sampai")
+}
+"#;
+const BULAT_F32: &str = r#"package main
+fn f(x: f32) -> f32 { x }
+pub fn main() {
+    let g = f
+    let a: f32 = 7
+    let b: []f32 = [1, 2.5, 16777216]
+    wok(a, typeof(a), b, f(3), typeof(f(3)))
+    wok(f(1.0000000596046447753906250001) == 1.0000001192092896, g(1.0000000596046447753906250001) == 1.0000001192092896)
+    let c: f32 = 16777217
+    wok("tidak sampai", c)
+}
+"#;
+const TITIK_N: &str = r#"package main
+fn tambah(a: f32, b: f32) -> f32 { return a + b }
+fn separuh(x: f32) -> f32 { x / 2 }
+fn dua(x: float) -> f32 = x * 2.0
+fn daftar(n: int) -> []f32 { return [0.1, 0.2, n as float] }
+pub fn main() {
+    let a: f32 = 0.1
+    var b: f32 = 16777217.0
+    const C: f32 = 3.0e38
+    let xs: []f32 = [0.1, 1.0, 2.5]
+    let t: (f32, int) = (0.7, 3)
+    let o: Option<f32> = Some(1.1)
+    wok(a, typeof(a), b, typeof(b), C, xs, typeof(xs[0]), t, typeof(t.0), o)
+    wok(tambah(0.1, 0.2), typeof(tambah(1.0, 2.0)), separuh(3.0), dua(0.1), typeof(dua(1.0)), daftar(7), typeof(daftar(1)[2]))
+    let biasa = 0.1
+    wok(biasa, typeof(biasa))
+}
+"#;
+const LITERAL: &str = r#"package main
+pub fn main() {
+    let a = 0.1 as f32
+    wok(a + 0.2, typeof(a + 0.2), 0.2 + a, a == 0.1, -0.1 < a, a * -1.5, 0.1 + 0.2, typeof(0.5 * 2))
+    let x = 1.0
+    wok(a + x, typeof(a + x), 16777216.5 + (1 as f32), typeof(1 + a))
+}
+"#;
+
+/// P3a SIMD (`JRG_SIMD=1`): konstruktor vektor, tampil, `typeof`, baca lajur (indeks negatif), `==` (NaN di lajur mana
+/// pun = tidak sama), JSON, dan lajur bulat yang tidak muat gagal keras — interpreter dan VM lewat SATU definisi
+/// (`crate::simd`, konstruktor di stdlib VM). Tanpa sakelar `f32x4` tetap nama yang tidak dikenal.
+#[test]
+fn simd_p3a_di_interpreter_dan_vm() {
+    const SRC: &str = r#"package main
+pub fn main() {
+    let a = f32x4(1.0, 2.5, -0.5, 3)
+    let b = f32x4(1.0, 2.5, -0.5, 3.0)
+    wok(a, typeof(a), a[1], typeof(a[1]), a[-1], a == b, a != b)
+    let i = i32x4(1, -2, 3, 2147483647)
+    wok(i, i[3], typeof(i[3]), json::stringify(i))
+    wok(u8x16(0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,255))
+    wok(f64x2(0.1, 0.2) == f64x2(0.1, 0.2), f64x2(0.0 / 0.0, 1.0) == f64x2(0.0 / 0.0, 1.0))
+    wok(i32x4(1, 2, 3, 2147483648))
+}
+"#;
+    const PAKAI: &str = "package main\nfn i32x4(a, b) { return a + b }\nstruct f32x4 { pub x: int }\npub fn main() {\n    \
+                         let f64x2 = 7\n    let u8x16 = |x| x * 2\n    wok(i32x4(1, 2), f32x4 { x: 3 }.x, f64x2, u8x16(4), \
+                         i64x2(1, 2))\n}\n";
+    const HARAP: &str = "f32x4(1.0, 2.5, -0.5, 3.0) f32x4 2.5 f32 3.0 true false\ni32x4(1, -2, 3, 2147483647) 2147483647 int [1,-2,3,2147483647]\nu8x16(0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 255)\ntrue false";
+    let dir = crate::bersama::dir_unik("jrg-simd");
+    std::fs::create_dir_all(&dir).expect("bikin dir");
+    let file = dir.join("uji.jrg");
+    std::fs::write(&file, SRC).expect("tulis");
+    for vm in [false, true] {
+        let mut cmd = Command::new(jrgc());
+        cmd.arg(&file).env("JRG_SIMD", "1").env("JRG_SOPAN", "1");
+        if vm { cmd.arg("--vm"); }
+        let out = jalankan_berbatas(cmd);
+        assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), HARAP, "vm={}", vm);
+        let galat = String::from_utf8_lossy(&out.stderr);
+        assert!(galat.contains("lajur ke-3 `i32x4` tidak bisa berisi `2147483648`"), "vm={}: {}", vm, galat);
+        let mut tanpa = Command::new(jrgc());
+        tanpa.arg(&file).env("JRG_SIMD", "0").env("JRG_SOPAN", "1");
+        if vm { tanpa.arg("--vm"); }
+        let o = jalankan_berbatas(tanpa);
+        assert!(!o.status_sukses && String::from_utf8_lossy(&o.stderr).contains("f32x4"), "tanpa sakelar, vm={}", vm);
+        // Nama pemakai (fungsi, struct, variabel, closure) menang atas nama vektor bawaan.
+        std::fs::write(&file, PAKAI).expect("tulis");
+        let mut cmd = Command::new(jrgc());
+        cmd.arg(&file).env("JRG_SOPAN", "1");
+        if vm { cmd.arg("--vm"); }
+        let out = jalankan_berbatas(cmd);
+        assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "3 3 7 8 i64x2(1, 2)", "nama pemakai, vm={}", vm);
+        std::fs::write(&file, SRC).expect("tulis");
+    }
+    // Tulis lajur (keputusan 2026-12-10: VM `Arc<Mutex<Lajur>>` seperti tuple): salinan sebelum tulis tidak ikut berubah,
+    // vektor di dalam larik dan tuple bisa ditulis, operator gabungan, NaN di lajur membuat `n == n` palsu.
+    const TULIS: &str = r#"package main
+pub fn main() {
+    var a = f32x4(1.0, 2.0, 3.0, 4.0)
+    let b = a
+    a[0] = 9
+    a[-1] += 0.5
+    wok(a, b)
+    var xs = [i32x4(1, 2, 3, 4), i32x4(5, 6, 7, 8)]
+    let ys = xs
+    xs[0][1] = 20
+    wok(xs, ys)
+    var t = (u8x16(0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0), 1)
+    t.0[1] = 255
+    wok(t)
+    let n = f64x2(0.0 / 0.0, 1.0)
+    wok(n == n)
+    a[1] = 16777217
+}
+"#;
+    const TULIS_HARAP: &str = "f32x4(9.0, 2.0, 3.0, 4.5) f32x4(1.0, 2.0, 3.0, 4.0)\n[i32x4(1, 20, 3, 4), i32x4(5, 6, 7, 8)] [i32x4(1, 2, 3, 4), i32x4(5, 6, 7, 8)]\n(u8x16(0, 255, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0), 1)\nfalse";
+    std::fs::write(&file, TULIS).expect("tulis");
+    for vm in [false, true] {
+        let mut cmd = Command::new(jrgc());
+        cmd.arg(&file).env("JRG_SIMD", "1").env("JRG_SOPAN", "1");
+        if vm { cmd.arg("--vm"); }
+        let out = jalankan_berbatas(cmd);
+        assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), TULIS_HARAP, "tulis lajur, vm={}", vm);
+        assert!(String::from_utf8_lossy(&out.stderr).contains("bilangan bulat `16777217`"), "vm={}", vm);
+    }
+    // P3b: aritmetika lajur pecahan (vektor-vektor, vektor-skalar di-splat), negasi, reduksi separuh-lipat (`sum`,
+    // `min_lane`/`max_lane` dengan aturan NaN/`-0.0` `math::min`/`max` skalar), `min`/`max`/`abs`/`sqrt`/`fma` (satu
+    // pembulatan), `v + v` atas satu penyimpanan; lajur bulat ditolak sampai P3c.
+    const P3B: &str = r#"package main
+pub fn main() {
+    let a = f32x4(1.0, 2.0, 3.0, 4.0)
+    let b = f32x4(0.5, 0.25, 0.1, 8.0)
+    wok(a + b, a - b, a * b, a / b, -a)
+    wok(a * 2, 2.0 * a, a + 0.1, 1 - a, a / 0)
+    wok(a.sum(), typeof(a.sum()), f32x4(0.1, 0.2, 0.3, 0.4).sum(), f64x2(0.1, 0.2).sum())
+    let n = 0.0 / 0.0
+    let c = f64x4(3.0, n, -0.0, 0.0)
+    wok(c.min_lane(), c.max_lane(), f64x4(1.0, 2.0, n, 0.5).min_lane())
+    wok(c.min(f64x4(0.0, 1.0, 0.0, -0.0)), c.max(1.0), (-a).abs(), f32x4(2, 9, 0.5, 1e10).sqrt())
+    wok(f32x4(1.5, 2.0, 3.0, 0.1).fma(2.0, f32x4(0.1, 0.1, 0.1, 0.1)), f64x2(0.1, 3.0).fma(3.0, 1.0))
+    let v = a
+    wok(v + v, v == a)
+    wok(i32x4(1, 2, 3, 4) + i32x4(1, 1, 1, 1))
+    wok(f32x4(1.0, 2.0, 3.0, 4.0) << 1)
+}
+"#;
+    const P3B_HARAP: &str = "f32x4(1.5, 2.25, 3.1, 12.0) f32x4(0.5, 1.75, 2.9, -4.0) f32x4(0.5, 0.5, 0.3, 32.0) f32x4(2.0, 8.0, 30.0, 0.5) f32x4(-1.0, -2.0, -3.0, -4.0)\nf32x4(2.0, 4.0, 6.0, 8.0) f32x4(2.0, 4.0, 6.0, 8.0) f32x4(1.1, 2.1, 3.1, 4.1) f32x4(0.0, -1.0, -2.0, -3.0) f32x4(inf, inf, inf, inf)\n10.0 f32 1.0 0.30000000000000004\n0.0 3.0 0.5\nf64x4(0.0, 1.0, 0.0, -0.0) f64x4(3.0, 1.0, 1.0, 1.0) f32x4(1.0, 2.0, 3.0, 4.0) f32x4(1.4142135, 3.0, 0.70710677, 100000.0)\nf32x4(3.1, 4.1, 6.1, 0.3) f64x2(1.3, 10.0)\nf32x4(2.0, 4.0, 6.0, 8.0) true\ni32x4(2, 3, 4, 5)";
+    std::fs::write(&file, P3B).expect("tulis");
+    for vm in [false, true] {
+        let mut cmd = Command::new(jrgc());
+        cmd.arg(&file).env("JRG_SIMD", "1").env("JRG_SOPAN", "1");
+        if vm { cmd.arg("--vm"); }
+        let out = jalankan_berbatas(cmd);
+        assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), P3B_HARAP, "P3b, vm={}", vm);
+        assert!(String::from_utf8_lossy(&out.stderr).contains("cuma untuk lajur bulat"), "vm={}", vm);
+    }
+    // P3c: lajur bulat berperiksa (`/` ke arah nol, `%` ikut pembilang), `& | ^ << >>`, `wrap_*` membungkus modulo
+    // 2^lebar, bandingan per lajur `lanes_*` → penanda, `all`/`any`/`select` atas penanda; luapan menyebut lajurnya.
+    const P3C: &str = r#"package main
+pub fn main() {
+    let a = i32x4(10, -7, 3, 2147483600)
+    let b = i32x4(3, 2, -2, 40)
+    wok(a + b, a - b, a * i32x4(1, 2, 3, 0), a / b, a % b)
+    wok(a & 6, a | 1, a ^ b, i32x4(1, 2, 3, 4) << 2, a >> 1, u8x16(255,0,0,0,0,0,0,0,0,0,0,0,0,0,0,1) >> 1)
+    wok(a.wrap_add(i32x4(0, 0, 0, 100)), u8x16(250,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0).wrap_add(10))
+    let m = a.lanes_gt(b)
+    wok(m, typeof(m), m.all(), m.any(), m.select(a, b), (m ^ m).any())
+    let f = f32x4(1.0, 0.0 / 0.0, 3.0, -1.0)
+    wok(f.lanes_lt(2.0), f.lanes_ne(f), f.lanes_eq(f).select(f, 0.0))
+    wok(a + i32x4(0, 0, 0, 100))
+}
+"#;
+    const P3C_HARAP: &str = "i32x4(13, -5, 1, 2147483640) i32x4(7, -9, 5, 2147483560) i32x4(10, -14, 9, 0) i32x4(3, -3, -1, 53687090) i32x4(1, -1, 1, 0)\ni32x4(2, 0, 2, 0) i32x4(11, -7, 3, 2147483601) i32x4(9, -5, -3, 2147483640) i32x4(4, 8, 12, 16) i32x4(5, -4, 1, 1073741800) u8x16(127, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0)\ni32x4(10, -7, 3, -2147483596) u8x16(4, 10, 10, 10, 10, 10, 10, 10, 10, 10, 10, 10, 10, 10, 10, 10)\nm32x4(true, false, true, true) m32x4 false true i32x4(10, 2, 3, 2147483600) false\nm32x4(true, false, false, true) m32x4(false, true, false, false) f32x4(1.0, 0.0, 3.0, -1.0)";
+    std::fs::write(&file, P3C).expect("tulis");
+    for vm in [false, true] {
+        let mut cmd = Command::new(jrgc());
+        cmd.arg(&file).env("JRG_SIMD", "1").env("JRG_SOPAN", "1");
+        if vm { cmd.arg("--vm"); }
+        let out = jalankan_berbatas(cmd);
+        assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), P3C_HARAP, "P3c, vm={}", vm);
+        assert!(String::from_utf8_lossy(&out.stderr).contains("lajur ke-3 `i32x4`: hasil `2147483600 + 100`"), "vm={}", vm);
+    }
+    // Vektor lain jenis sebagai argumen method DITOLAK (dulu lajurnya dibaca dengan tata letak yang salah — temuan
+    // Yoga), dan indeks salah jenis memakai kalimat `tipe_index_salah` yang sama dengan LLVM.
+    for (src, harap) in [
+        ("package main\npub fn main() {\n    wok(f32x4(1, 2, 3, 4).min(f64x2(0.5, 9)))\n}\n", "vektor `f32x4` dan `f64x2` harus sejenis"),
+        ("package main\npub fn main() {\n    wok(i32x4(1, 2, 3, 4)[1.0])\n}\n", "tidak bisa index `i32x4` dengan `float`"),
+        // Lajur bulat dibuka (bukan dijanjikan): negasi, `sum`, `min_lane`/`max_lane`, `abs`, `min`/`max` berperiksa
+        // seperti skalar 64 bit; luapan gagal keras menyebut lajurnya (reduksi: hasil antara, urutan separuh-lipat).
+        ("package main\npub fn main() {\n    let a = i32x4(5, -7, 2147483647, -2147483647)\n    wok(-a, a.abs(), a.min_lane(), a.max_lane(), a.min(0), a.max(i32x4(9, 9, 9, 9)))\n    wok(i32x4(1, 2, 3, 4).sum(), u8x16(1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16).sum(), i32x4(2147483647, 1, -5, 0).sum())\n    wok(i32x4(2147483647, 1, 1, 0).sum())\n}\n",
+         "`sum` atas `i32x4`: hasil antara `2147483647 + 1` di luar -2147483648..2147483647"),
+        ("package main\npub fn main() {\n    wok(-i32x4(-2147483648, 0, 0, 0))\n}\n", "lajur ke-0 `i32x4`: hasil `-(-2147483648)` di luar"),
+        ("package main\npub fn main() {\n    wok(i8x16(-128,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0).abs())\n}\n", "lajur ke-0 `i8x16`: hasil `abs(-128)` di luar -128..127"),
+        ("package main\npub fn main() {\n    wok(i32x4(1, 2, 3, 4).sqrt())\n}\n", "`sqrt` atas `i32x4`: cuma untuk lajur pecahan"),
+        ("package main\npub fn main() {\n    wok(m32x4(true, false, true, true))\n}\n", "penanda `m32x4` tidak punya konstruktor"),
+        // Penanda yang dibuat bandingan bukan angka: tidak bisa ditambah (kalimat P3c).
+        ("package main\nfn dua(v: f32x4) -> f32x4 { v * 2 }\npub fn main() {\n    let a: f32x4 = f32x4(1, 2, 3, 4)\n    let m: m32x4 = a.lanes_gt(2.0)\n    wok(dua(a), m)\n    wok(m + m)\n}\n",
+         "penanda cuma untuk"),
+        ("package main\npub fn main() {\n    var a = i32x4(1, 2, 3, 4)\n    a[\"x\"] = 1\n}\n", "tidak bisa index `i32x4` dengan `string`"),
+    ] {
+        std::fs::write(&file, src).expect("tulis");
+        for vm in [false, true] {
+            let mut cmd = Command::new(jrgc());
+            cmd.arg(&file).env("JRG_SIMD", "1").env("JRG_SOPAN", "1");
+            if vm { cmd.arg("--vm"); }
+            let out = jalankan_berbatas(cmd);
+            assert!(!out.status_sukses && String::from_utf8_lossy(&out.stderr).contains(harap),
+                "vm={}: {}", vm, String::from_utf8_lossy(&out.stderr));
+            if harap.starts_with("`sum` atas `i32x4`") {
+                assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "i32x4(-5, 7, -2147483647, 2147483647) i32x4(5, 7, 2147483647, 2147483647) -2147483647 2147483647 i32x4(0, -7, 0, -2147483647) i32x4(9, 9, 2147483647, 9)\n10 136 2147483643", "vm={}", vm);
+            }
+        }
+    }
+    // P3-muat: `T::load(xs, i)` satu pemeriksaan rentang (negatif DITOLAK), `xs = v.store(xs, i)` larik baru (salinan
+    // lain tidak ikut berubah), `v.to_array()`; elemen lewat aturan lajur.
+    std::fs::write(&file, "package main\npub fn main() {\n    var xs = [1.0, 2.0, 3.0, 4.0, 5.0, 6.0]\n    let v = f64x4::load(xs, 2)\n    wok(v, f64x4::load(xs, 0).to_array(), i32x4::load([1, 2, 3, 4, 5], 1))\n    let ys = xs\n    xs = (v * 10).store(xs, 1)\n    let zs = f64x4(9, 9, 9, 9).store(xs, 0)\n    wok(xs, ys, zs)\n    wok(f32x4::load(xs, 3))\n}\n").expect("tulis");
+    for vm in [false, true] {
+        let mut cmd = Command::new(jrgc());
+        cmd.arg(&file).env("JRG_SIMD", "1").env("JRG_SOPAN", "1");
+        if vm { cmd.arg("--vm"); }
+        let out = jalankan_berbatas(cmd);
+        assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "f64x4(3.0, 4.0, 5.0, 6.0) [1.0, 2.0, 3.0, 4.0] i32x4(2, 3, 4, 5)\n[1.0, 30.0, 40.0, 50.0, 60.0, 6.0] [1.0, 2.0, 3.0, 4.0, 5.0, 6.0] [9.0, 9.0, 9.0, 9.0, 60.0, 6.0]", "muat, vm={}", vm);
+        assert!(String::from_utf8_lossy(&out.stderr).contains("`f32x4::load`: rentang 3..7 di luar larik sepanjang 6"), "vm={}", vm);
+    }
+    for (src, harap) in [
+        ("wok(f64x4::load([1.0, 2.0], -1))", "`f64x4::load`: indeks -1 negatif — muat lajur tidak menghitung dari belakang (tulis `len(xs) - 4` untuk 4 elemen terakhir)"),
+        ("wok(i32x4::load([1, 2.5, 3, 4], 0))", "lajur ke-1 `i32x4` tidak bisa berisi pecahan"),
+        ("wok(f64x2(1, 2).store([1.0], 0))", "`f64x2.store`: rentang 0..2 di luar larik sepanjang 1"),
+        ("wok(f64x4::load([1.0, 2.0, 3.0, 4.0], 0.0))", "`f64x4::load`: indeks harus `int`, dapat `float`"),
+        ("wok(f64x2::load(\"ab\", 0))", "`f64x2::load`: butuh larik, dapat `string`"),
+        // `store` menurut golongan (keputusan Agus): beda golongan dan `f64` ke elemen `f32` gagal keras; penanda tidak.
+        ("wok(i32x4(1, 2, 3, 4).store([1.5, 2.5, 3.5, 4.5], 0))", "`i32x4.store`: elemen ke-0 `float`, lajur `int` — muat dulu ke vektor sejenis"),
+        ("wok(f64x2(1, 2).store([1, 2, 3], 1))", "`f64x2.store`: elemen ke-1 `int`, lajur `float`"),
+        ("let h: f32 = 0.5\n    wok(f64x2(1, 2).store([h, h], 0))", "`f64x2.store`: elemen ke-0 `f32`, lajur `float`"),
+        ("wok(i32x4(1, 2, 3, 4).lanes_lt(2).store([1, 2, 3, 4], 0))", "`store` atas penanda `m32x4`"),
+    ] {
+        std::fs::write(&file, format!("package main\npub fn main() {{\n    {}\n}}\n", src)).expect("tulis");
+        for vm in [false, true] {
+            let mut cmd = Command::new(jrgc());
+            cmd.arg(&file).env("JRG_SIMD", "1").env("JRG_SOPAN", "1");
+            if vm { cmd.arg("--vm"); }
+            let out = jalankan_berbatas(cmd);
+            assert!(!out.status_sukses && String::from_utf8_lossy(&out.stderr).contains(harap),
+                "{} vm={}: {}", src, vm, String::from_utf8_lossy(&out.stderr));
+        }
+    }
+    // Golongan yang sah: lajur bulat sempit ke elemen `int`, `f32xN` ke elemen `float` MELEBAR.
+    std::fs::write(&file, "package main\npub fn main() {\n    var f = [0.0, 0.0, 0.0, 0.0]\n    f = f32x4(0.1, 2, 3, 4).store(f, 0)\n    wok(f, typeof(f[0]), u8x16(1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,250).store(arr::fill(0, 16), 0)[15])\n}\n").expect("tulis");
+    for vm in [false, true] {
+        let mut cmd = Command::new(jrgc());
+        cmd.arg(&file).env("JRG_SIMD", "1").env("JRG_SOPAN", "1");
+        if vm { cmd.arg("--vm"); }
+        let out = jalankan_berbatas(cmd);
+        assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "[0.10000000149011612, 2.0, 3.0, 4.0] float 250", "golongan, vm={}", vm);
+    }
+    // P3d: `T::splat`, `v.shuffle(idx)` (indeks dari variabel juga sah; larik tetap `shuffle` acak lama), `U::from(v)`
+    // per lajur lewat aturan skalar `as` (pecahan dipotong, `-0.5` ke tak bertanda jadi `0`).
+    std::fs::write(&file, "package main\npub fn main() {\n    wok(f32x4::splat(0.1), i32x4::splat(7))\n    let v = f64x4(1.5, -2.5, 3.0, 4.0)\n    let idx = [1, 1, 2, 3]\n    wok(v.shuffle([3, 2, 1, 0]), v.shuffle(idx), len([3, 1, 2].shuffle()))\n    wok(i32x4::from(v), f32x4::from(i32x4(1, 2, 16777217, -4)), u32x4::from(f64x4(-0.5, 1.9, 2, 3)))\n}\n").expect("tulis");
+    for vm in [false, true] {
+        let mut cmd = Command::new(jrgc());
+        cmd.arg(&file).env("JRG_SIMD", "1").env("JRG_SOPAN", "1");
+        if vm { cmd.arg("--vm"); }
+        let out = jalankan_berbatas(cmd);
+        assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "f32x4(0.1, 0.1, 0.1, 0.1) i32x4(7, 7, 7, 7)\nf64x4(4.0, 3.0, -2.5, 1.5) f64x4(-2.5, -2.5, 3.0, 4.0) 3\ni32x4(1, -2, 3, 4) f32x4(1.0, 2.0, 16777216.0, -4.0) u32x4(0, 1, 2, 3)", "p3d, vm={}", vm);
+    }
+    for (src, harap) in [
+        ("wok(i32x4::splat(1.5))", "`i32x4::splat`: lajur tidak bisa berisi pecahan"),
+        ("wok(f64x2(1, 2).shuffle([0, -1]))", "`f64x2.shuffle`: indeks ke-1 bernilai -1 di luar 0..1 — shuffle tidak menghitung dari belakang"),
+        ("wok(f64x2(1, 2).shuffle([0]))", "`f64x2.shuffle`: butuh 2 indeks, dapat 1"),
+        ("wok(f64x2(1, 2).shuffle([0, 1.0]))", "`f64x2.shuffle`: indeks ke-1 harus `int`, dapat `float`"),
+        ("wok(i8x16::from(i32x4(1, 2, 3, 4)))", "`i8x16::from`: `i32x4` punya 4 lajur, `i8x16` 16"),
+        ("wok(i32x4::from(f64x4(1, 2, math::NAN, 4)))", "`i32x4::from`: lajur ke-2: `NaN` tidak bisa jadi `i32`"),
+        ("wok(u8x16::from(i8x16(1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,-1)))", "`u8x16::from`: lajur ke-15: `-1` tidak muat di `u8`"),
+        ("wok(i32x4::from(i32x4(1, 2, 3, 4).lanes_lt(2)))", "`i32x4::from`: penanda tidak lewat `from`"),
+    ] {
+        std::fs::write(&file, format!("package main\npub fn main() {{\n    {}\n}}\n", src)).expect("tulis");
+        for vm in [false, true] {
+            let mut cmd = Command::new(jrgc());
+            cmd.arg(&file).env("JRG_SIMD", "1").env("JRG_SOPAN", "1");
+            if vm { cmd.arg("--vm"); }
+            let out = jalankan_berbatas(cmd);
+            assert!(!out.status_sukses && String::from_utf8_lossy(&out.stderr).contains(harap),
+                "{} vm={}: {}", src, vm, String::from_utf8_lossy(&out.stderr));
+        }
+    }
+    // `json::pretty` menjabarkan vektor seperti larik angka (keputusan Agus): sama dengan larik yang sama.
+    std::fs::write(&file, "package main\npub fn main() {\n    wok(json::pretty([f64x2(0.1, 2)]))\n    wok(json::pretty(i32x4(1, 2, 3, 4), 4) == json::pretty([1, 2, 3, 4], 4))\n}\n").expect("tulis");
+    for vm in [false, true] {
+        let mut cmd = Command::new(jrgc());
+        cmd.arg(&file).env("JRG_SIMD", "1").env("JRG_SOPAN", "1");
+        if vm { cmd.arg("--vm"); }
+        let out = jalankan_berbatas(cmd);
+        assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "[\n  [\n    0.1,\n    2.0\n  ]\n]\ntrue", "pretty, vm={}", vm);
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 #[test]
 fn program_tak_sah_ditolak_dua_backend() {
     let mut gagal = Vec::new();
@@ -2744,17 +3251,6 @@ mod serve {
         panic!("pelayan uji tidak pernah siap di lima port berturut-turut");
     }
 
-    /// Dua port yang PASTI berbeda.
-    fn dua_port_bebas() -> (u16, u16) {
-        let a = TcpListener::bind("127.0.0.1:0").unwrap();
-        let b = TcpListener::bind("127.0.0.1:0").unwrap();
-        let pa = a.local_addr().unwrap().port();
-        let pb = b.local_addr().unwrap().port();
-        drop(a);
-        drop(b);
-        (pa, pb)
-    }
-
     /// Celah antara melepas port dan server mengikatnya tidak bisa ditutup dari
     /// sini — proses lain boleh menyambarnya.
     fn jalankan_ulet(vm: bool) -> Option<Vec<String>> {
@@ -2891,6 +3387,127 @@ pub fn main() {
             let _ = std::fs::remove_dir_all(&dir);
             assert_eq!(hasil, ["413 Payload Too Large", "413 Payload Too Large", "400 Bad Request", "400 Bad Request",
                                "431 Request Header Fields Too Large", "200 3"], "vm={}", vm);
+        }
+    }
+
+    /// Jatah fd habis: `accept` gagal seketika, dan loopnya dulu memutar CPU penuh (#1595). Linux memesan fd `accept` sebelum
+    /// menunggu, jadi programnya merebut fd itu selagi klien datang silih berganti; sesudah dilepas, pelayannya harus pulih.
+    #[test]
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    fn jatah_fd_habis_tidak_memutar_cpu_di_dua_mesin() {
+        const HABISKAN: &str = r#"package main
+pub fn main() {
+  let r = dok::router_new()
+  dok::router_get(r, "/", |req| dok::text("pulih"))
+  spawn { dok::serve(r, PORT) }
+  time::sleep(1)
+  var isi = []
+  var penuh = false
+  loop {
+    match dok::udp_bind("127.0.0.1", 0) {
+      Ok(s) => { isi = isi + [s]; if penuh { break } }
+      Err(_) => { penuh = true }
+    }
+  }
+  wok("habis")
+  time::sleep(3)
+  for _, s in isi { dok::udp_close(s) }
+  time::sleep(60)
+}
+"#;
+        for vm in [false, true] {
+            let (mut anak, port, dir) = ulang_port(|port| {
+                let dir = std::env::temp_dir().join(format!("jrg-serve-fd-{}", port));
+                std::fs::create_dir_all(&dir).unwrap();
+                let berkas = dir.join("s.jrg");
+                std::fs::write(&berkas, HABISKAN.replace("PORT", &port.to_string())).unwrap();
+                let mut cmd = Command::new("sh");
+                cmd.args(["-c", "ulimit -n 64; exec \"$0\" \"$@\"", jrgc()]).arg(&berkas)
+                    .env("JRG_SOPAN", "1").env("JRG_STDOUT", "baris")
+                    .stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::null());
+                if vm { cmd.arg("--vm"); }
+                (Server(cmd.spawn().unwrap()), dir)
+            });
+            let mut keluar = anak.0.stdout.take().unwrap();
+            let habis = std::thread::spawn(move || { let mut b = [0u8; 5]; keluar.read_exact(&mut b).is_ok() });
+            let batas = Instant::now() + Duration::from_secs(20);
+            while !habis.is_finished() && Instant::now() < batas {
+                let _ = TcpStream::connect(("127.0.0.1", port));
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            assert!(habis.is_finished() && habis.join().unwrap(), "vm={}: jatah fd tidak pernah habis", vm);
+            // utime + stime (kolom 14 dan 15) dalam tik 10 md; nama proses di dalam kurung bisa berspasi.
+            let tik = || -> u64 {
+                let s = std::fs::read_to_string(format!("/proc/{}/stat", anak.0.id())).unwrap();
+                s.rsplit(')').next().unwrap().split_whitespace().skip(11).take(2).map(|x| x.parse::<u64>().unwrap()).sum()
+            };
+            std::thread::sleep(Duration::from_millis(200));
+            let awal = tik();
+            std::thread::sleep(Duration::from_secs(1));
+            let pakai = tik() - awal;
+            let jawab = minta(port, "GET", "/");
+            drop(anak);
+            let _ = std::fs::remove_dir_all(&dir);
+            assert!(pakai < 25, "vm={}: {} tik CPU dalam satu detik tanpa pekerjaan", vm, pakai);
+            assert_eq!(jawab.as_deref(), Some("pulih"), "vm={}: pelayan tidak pulih", vm);
+        }
+    }
+
+    /// Koneksi yang sudah diterima tetap dijawab walau jatah fd habis (#1598): dulu soketnya disalin dulu, salinannya gagal, dan
+    /// kliennya diputus tanpa jawaban. Yang butuh fd baru (WebSocket, berkas statis) dijawab 503, bukan 404 atau putus.
+    #[test]
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    fn jatah_fd_habis_tetap_menjawab_di_dua_mesin() {
+        const PENUHI: &str = r#"package main
+pub fn main() {
+  let r = dok::router_new()
+  dok::router_get(r, "/", |req| dok::text("hidup"))
+  dok::router_ws(r, "/ws", |c, req| { dok::ws_send(c, "x") })
+  dok::router_static(r, "/s", "FOLDER")
+  spawn { dok::serve(r, PORT) }
+  time::sleep(1)
+  var isi = []
+  loop {
+    match dok::udp_bind("127.0.0.1", 0) {
+      Ok(s) => { isi = isi + [s] }
+      Err(_) => { break }
+    }
+  }
+  wok("habis")
+  time::sleep(60)
+  wok(len(isi))
+}
+"#;
+        for vm in [false, true] {
+            let (mut anak, port, dir) = ulang_port(|port| {
+                let dir = std::env::temp_dir().join(format!("jrg-serve-penuh-{}", port));
+                std::fs::create_dir_all(&dir).unwrap();
+                std::fs::write(dir.join("a.txt"), "isi").unwrap();
+                let berkas = dir.join("s.jrg");
+                std::fs::write(&berkas, PENUHI.replace("PORT", &port.to_string()).replace("FOLDER", dir.to_str().unwrap())).unwrap();
+                let mut cmd = Command::new("sh");
+                cmd.args(["-c", "ulimit -n 64; exec \"$0\" \"$@\"", jrgc()]).arg(&berkas)
+                    .env("JRG_SOPAN", "1").env("JRG_STDOUT", "baris")
+                    .stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::null());
+                if vm { cmd.arg("--vm"); }
+                (Server(cmd.spawn().unwrap()), dir)
+            });
+            let mut b = [0u8; 5];
+            anak.0.stdout.take().unwrap().read_exact(&mut b).expect("programnya berhenti sebelum jatah fd habis");
+            let status = |jalur: &str, kepala: &str| -> String {
+                let mut s = TcpStream::connect(("127.0.0.1", port)).unwrap();
+                s.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+                write!(s, "GET {} HTTP/1.1\r\nHost: 127.0.0.1\r\n{}\r\n", jalur, kepala).unwrap();
+                let mut isi = Vec::new();
+                let _ = s.read_to_end(&mut isi);
+                let isi = String::from_utf8_lossy(&isi).to_string();
+                format!("{} {}", isi.split(' ').nth(1).unwrap_or("putus"), isi.split("\r\n\r\n").nth(1).unwrap_or(""))
+            };
+            let ws = "Connection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n";
+            let hasil = [status("/", ""), status("/s/a.txt", ""), status("/ws", ws), status("/", "")];
+            drop(anak);
+            let _ = std::fs::remove_dir_all(&dir);
+            assert_eq!(hasil, ["200 hidup", "503 Service Unavailable", "503 Service Unavailable", "200 hidup"], "vm={}", vm);
         }
     }
 
@@ -5653,7 +6270,9 @@ fn argumen_builtin_telanjang_dihitung_dua_arah() {
             continue;
         }
         // Tanpa batas: argumen ekstra harus DITOLAK atau benar-benar DIPAKAI.
-        let dasar = ["", "1", "\"a\"", "[1, 2]", "1, 2", "1, 2, 3"].into_iter().find(|b| {
+        // Konstruktor vektor (`f32x4`, `u8x16`, …) butuh tepat 4, 8 atau 16 lajur.
+        let (d4, d8, d16) = (vec!["1"; 4].join(", "), vec!["1"; 8].join(", "), vec!["1"; 16].join(", "));
+        let dasar = ["", "1", "\"a\"", "[1, 2]", "1, 2", "1, 2, 3", d4.as_str(), d8.as_str(), d16.as_str()].into_iter().find(|b| {
             let (i, v) = dua(&format!("{}({})", n, b));
             !ditolak(&i) && !ditolak(&v)
         });
@@ -10098,5 +10717,90 @@ fn bulat_lawan_pecahan_dibandingkan_tepat() {
     for vm in [false, true] {
         let h = jalankan(BANDING_BULAT_PECAHAN, vm);
         assert!(h.sukses && h.keluaran == BANDING_BULAT_PECAHAN_HARAP, "vm={}:\n{}", vm, h.keluaran);
+    }
+}
+
+/// `f128` di dua mesin acuan (P4.4): program yang sama dengan `f128_di_llvm_tepat_dan_menolak_keras` menjawab
+/// byte-identik dengan LLVM, dan penolakannya berkalimat sama. Larik campur (`["x", a]`) SAH di acuan — yang
+/// menolaknya cuma LLVM, selama `f128` bertag belum dipasang di sana.
+#[test]
+fn f128_di_acuan_sama_dengan_llvm() {
+    let jalan = |src: &str, sakelar: &str, mesin: &[&str]| {
+        let dir = std::env::temp_dir().join(format!("jrg_f128_{}_{}", std::process::id(), mesin.len()));
+        std::fs::create_dir_all(&dir).expect("buat direktori");
+        let file = dir.join("uji.jrg");
+        std::fs::write(&file, src).expect("tulis sumber");
+        let o = Command::new(jrgc()).arg(&file).args(mesin)
+            .env("JRG_F128", sakelar).env("JRG_SOPAN", "1").env("JRG_BAHASA", "id").output().expect("jalankan jrgc");
+        let _ = std::fs::remove_dir_all(&dir);
+        (String::from_utf8_lossy(&o.stdout).to_string(), String::from_utf8_lossy(&o.stderr).to_string(), o.status.success())
+    };
+    for mesin in [&[][..], &["--vm"][..]] {
+        let (k, g, ok) = jalan("pub fn main() {\n    let a: f128 = 0.1\n    let b: f128 = 0.2\n    wok(a + b, a * 3, -a)\n\
+            let q: f128 = 1.0 / 3.0\n    wok(q, \"{:.30}\".format(q), typeof(q))\n    var s: f128 = 0.0\n\
+            for i in 0..10 { s += 0.1 }\n    wok(s, s < 1.0, a == 0.1, a as float)\n\
+            let d: f128 = 2.0\n    wok(math::sqrt(d), math::floor(-2.5 as f128), math::round(-0.5 as f128))\n\
+            let z: f128 = 0.0\n    wok(d / z, math::is_nan(z / z), math::min(d, z / z))\n\
+            let n: f128 = 12345678901234567890\n    wok(n, n as i128, [a, d])\n\
+            wok([\"x\", a], json::stringify([a, d]), a as f32, (1.0 + 2 / 3) as f128, d > 1, -z)\n}\n", "1", mesin);
+        assert!(ok, "f128 gagal di {:?}:\n{}", mesin, g);
+        assert_eq!(k, "0.30000000000000000000000000000000004 0.30000000000000000000000000000000004 -0.1\n\
+            0.3333333333333333333333333333333333 0.333333333333333333333333333333 f128\n\
+            0.9999999999999999999999999999999999 true true 0.1\n\
+            1.414213562373095048801688724209698 -3.0 -1.0\n\
+            inf true NaN\n\
+            12345678901234567890.0 12345678901234567890 [0.1, 2.0]\n\
+            [x, 0.1] [0.1,2.0] 0.1 1.0 true -0.0\n", "mesin {:?}", mesin);
+        for (src, kalimat) in [
+            ("let a: f128 = 2.0\n    wok(a % a)", "`%` belum ada untuk `f128`"),
+            ("let a: f128 = 2.0\n    wok(math::sin(a))", "`math::sin` belum ada untuk `f128`"),
+            ("let a: f128 = 2.0\n    let b: float = a", "nilai `f128` masuk ke tempat yang bertipe `float`"),
+            ("let a: f128 = 2.0\n    let b: f32 = a", "nilai `f128` masuk ke tempat yang bertipe `f32`"),
+            ("let n: i128 = 100000000000000000000000000000000001\n    let t: f128 = n",
+             "tidak terwakili tepat di `f128` (terdekat `100000000000000000000000000000000000.0`)"),
+            ("let z: f128 = 0.0\n    wok((z / z) as int)", "NaN"),
+            ("wok(\"0.1\" as f128)", "`teks `as f128`` belum ada untuk `f128`"),
+            ("let z: f128 = 0.0\n    wok(json::stringify(1.0 as f128 / z))", "tidak punya padanan di JSON"),
+        ] {
+            let (k, g, ok) = jalan(&format!("pub fn main() {{\n    {}\n}}\n", src), "1", mesin);
+            assert!(!ok && g.contains(kalimat), "{:?} harus gagal menyebut {:?}:\n{}{}", mesin, kalimat, k, g);
+        }
+        let (_, g, ok) = jalan("pub fn main() {\n    let a: f128 = 0.1\n    wok(a)\n}\n", "0", mesin);
+        assert!(!ok && g.contains("tipe `f128` dimatikan di jalan ini"), "sakelar mati {:?}: {}", mesin, g);
+    }
+    // Nyala bawaan (P4.5) — kecuali `--jit`, yang dibekukan dan menolak dengan kalimatnya sendiri.
+    let (k, g, ok) = jalan("pub fn main() {\n    let a: f128 = 0.1\n    wok(a * 3)\n}\n", "", &[]);
+    assert!(ok && k == "0.30000000000000000000000000000000004\n", "bawaan: {}{}", k, g);
+    let (_, g, ok) = jalan("pub fn main() {\n    let a: f128 = 0.1\n    wok(a)\n}\n", "", &["--jit"]);
+    assert!(!ok && g.contains("tipe `f128` belum ada di `--jit`"), "--jit: {}", g);
+}
+
+/// Aturan L ekspresi konstan di tempat `f32` (keputusan 2026-12-12): `(0.1 + 0.1) * 0.1` dihitung per langkah di
+/// `f32` dari teks tiap literal (`0.020000001`), bukan di `float` lalu disempitkan (`0.02`). Sub-pohon bulat
+/// tetap bulat; ekspresi yang memuat nama tidak terkena.
+#[test]
+fn aturan_l_konstan_f32_di_dua_mesin() {
+    let src = "fn g(x: f32) -> f32 { x }\nfn h(x: f128) -> f128 { x }\n\
+        pub fn main() {\n    let a: f32 = (0.1 + 0.1) * 0.1\n    let b: f32 = 1.0 + 2 / 3\n\
+        let t = 0.1\n    let c: f32 = (t + 0.1) * 0.1\n    wok(a, b, c, ((0.1 + 0.1) * 0.1) as f32)\n\
+        wok(g((0.1 + 0.1) * 0.1), h(0.1), h(1.0 / 3.0))\n}\n";
+    for vm in [false, true] {
+        let h = jalankan(src, vm);
+        assert!(h.sukses, "vm={}: {}", vm, h.keluaran);
+        assert_eq!(h.keluaran, "0.020000001 1.0 0.02 0.020000001\n0.020000001 0.1 0.3333333333333333333333333333333333",
+            "vm={}", vm);
+    }
+}
+
+/// AGI-20261203-14: HOF bawaan beraritas salah mengevaluasi argumennya dulu (efek sampingnya terjadi), lalu gagal —
+/// `--vm` dulu langsung gagal tanpa menjalankan `efek()`.
+#[test]
+fn hof_beraritas_salah_mengevaluasi_argumennya_dulu() {
+    let src = "package main\nfn efek() -> []int {\n wok(\"EFEK_JALAN\")\n return [1, 2]\n}\npub fn main() {\n let _ = arr::map(efek())\n}\n";
+    for vm in [false, true] {
+        let h = jalankan(src, vm);
+        assert!(!h.sukses, "vm={}: harusnya gagal", vm);
+        assert_eq!(h.keluaran, "EFEK_JALAN", "vm={}: efek samping argumen harus terjadi sebelum gagal", vm);
+        assert!(jalankan_keluaran_penuh(src, vm).contains("arr::map"), "vm={}: kalimat harus menyebut arr::map", vm);
     }
 }

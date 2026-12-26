@@ -460,7 +460,7 @@ impl Parser {
         let span = Span::dummy();
         let field = |nama: &str, bawaan: Option<u128>| StructField {
             vis: Visibility::Public, name: nama.to_string(), ty: TypeExpr::Primitive(PrimTy::Int),
-            default: bawaan.map(|n| Box::new(Expr::Literal(LitKind::Int(n), span))), span };
+            default: bawaan.map(|n| Box::new(Expr::Literal(LitKind::bulat(n), span))), span };
         items.push(Item::Struct(StructDecl {
             vis: Visibility::Public, name: "Warna".to_string(),
             generics: GenericParams { params: Vec::new(), span: None }, parent: None, where_clause: Vec::new(),
@@ -805,6 +805,10 @@ impl Parser {
 
         let mut dikenal: std::collections::HashSet<String> =
             TIPE_BAWAAN.iter().map(|s| s.to_string()).collect();
+        // Vektor SIMD (P3, `JRG_SIMD=1`): `f32x4` dkk. — juga penanda `m32x4` — sah sebagai anotasi.
+        if crate::simd::simd_sungguhan() {
+            dikenal.extend(crate::simd::SEMUA.iter().map(|(n, _)| n.to_string()));
+        }
         for item in &file.items {
             match item {
                 Item::Struct(sd) => { dikenal.insert(sd.name.clone()); }
@@ -1415,32 +1419,37 @@ pub(crate) fn nama_mut_pola(p: &Pattern, keluar: &mut Vec<String>) {
     }
 }
 
-fn kumpul_nama_pola(p: &Pattern, keluar: &mut Vec<String>) {
+/// Nama yang PASTI diikat pola: boleh kurang, tidak pernah lebih (penjaga arena LLVM bergantung padanya), jadi nama
+/// berhuruf kapital dilewati — bisa varian unit yang menguji. `let .. else` memakai `nama_ekspor_let_else`.
+pub(crate) fn kumpul_nama_pola(p: &Pattern, keluar: &mut Vec<String>) { kumpul_nama(p, false, keluar) }
+
+/// Nama yang dikeluarkan `let POLA = e else {..}`: juga pengikat berhuruf kapital (`Some(X)`, AGI-20261215-06). Varian
+/// unit berkas yang ikut terkumpul MENGUJI dirinya sendiri di `let` hasil penurunan, jadi artinya tetap; `None` tak pernah.
+pub(crate) fn nama_ekspor_let_else(p: &Pattern, keluar: &mut Vec<String>) { kumpul_nama(p, true, keluar) }
+
+fn kumpul_nama(p: &Pattern, kapital: bool, keluar: &mut Vec<String>) {
     match p {
         Pattern::Ident { name, .. } => {
-            // `_` tidak mengikat, dan nama varian unit MENGUJI alih-alih mengikat
-            // (`None`, atau varian tanpa payload yang disebut telanjang) — memasukkannya …
-            if name != "_" && !name.starts_with(char::is_uppercase) {
+            let varian_mungkin = name.starts_with(char::is_uppercase);
+            if name != "_" && name != "None" && (kapital || !varian_mungkin) {
                 keluar.push(name.clone());
             }
         }
         Pattern::Binding { name, inner, .. } => {
             keluar.push(name.clone());
-            kumpul_nama_pola(inner, keluar);
+            kumpul_nama(inner, kapital, keluar);
         }
-        Pattern::Tuple { elems, .. } => { for e in elems { kumpul_nama_pola(e, keluar) } }
-        Pattern::Struct { fields, .. } => { for f in fields { kumpul_nama_pola(&f.pat, keluar) } }
-        Pattern::Enum { inner, .. } => { if let Some(i) = inner { kumpul_nama_pola(i, keluar) } }
-        Pattern::Ref { inner, .. } => kumpul_nama_pola(inner, keluar),
+        Pattern::Tuple { elems, .. } => { for e in elems { kumpul_nama(e, kapital, keluar) } }
+        Pattern::Struct { fields, .. } => { for f in fields { kumpul_nama(&f.pat, kapital, keluar) } }
+        Pattern::Enum { inner, .. } => { if let Some(i) = inner { kumpul_nama(i, kapital, keluar) } }
+        Pattern::Ref { inner, .. } => kumpul_nama(inner, kapital, keluar),
         Pattern::Array { before, rest, after, .. } => {
-            for e in before { kumpul_nama_pola(e, keluar) }
+            for e in before { kumpul_nama(e, kapital, keluar) }
             if let Some(Some(n)) = rest { keluar.push(n.clone()) }
-            for e in after { kumpul_nama_pola(e, keluar) }
+            for e in after { kumpul_nama(e, kapital, keluar) }
         }
-        // Alternasi tidak boleh menyumbang nama: tiap cabangnya bisa
-        // mengikat himpunan yang berbeda, dan `let … else` butuh satu
-        // himpunan yang pasti.
-        Pattern::Or { .. } => {}
+        // Tiap cabang alternatif wajib mengikat nama yang sama (`cek_alternatif`), jadi cabang pertama mewakili.
+        Pattern::Or { pats, .. } => { if let Some(p) = pats.first() { kumpul_nama(p, kapital, keluar) } }
         Pattern::Literal { .. } | Pattern::Range { .. } | Pattern::Wildcard(_) => {}
     }
 }

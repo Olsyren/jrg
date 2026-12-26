@@ -485,7 +485,9 @@ impl Compiler {
             PatternSource::Field(parent, field) => {
                 self.emit_pattern_source(parent);
                 let ni = self.chunk.add_name(field);
-                self.chunk.emit_arg(crate::vm::visibilitas::opcode_get(field), ni);
+                // Privasi pola diputuskan per MODUL (`ruang_tipe`, AGI-20261119-37), seperti interpreter dan LLVM —
+                // dulu sub-pola literal lewat `GetFieldPrivat` ditolak di sini saja (AGI-20261203-16).
+                self.chunk.emit_arg(OpCode::GetField, ni);
             }
             PatternSource::Payload(parent) => {
                 self.emit_pattern_source(parent);
@@ -574,7 +576,7 @@ impl Compiler {
             // Jangkauannya sudah dijaga parser (literal positif sampai `i128::MAX`, yang
             // negatif disimpan sebagai pola bit-nya), jadi seluruh 128 bit sah di sini.
             // Dulu dibatasi 64 bit — sisa VM lama — dan `--vm` menolak pola yang jalan di acuan.
-            LitKind::Int(n) => {
+            LitKind::Int(n, _) => {
                 let ci = self.chunk.add_constant(VmValue::Int(*n as i128));
                 self.chunk.emit_arg(OpCode::Const, ci);
                 Ok(())
@@ -620,6 +622,11 @@ impl Compiler {
             Pattern::Literal { lit, .. } => {
                 self.emit_pattern_source(source);
                 self.compile_pattern_lit(lit)?;
+                // Aturan L (`JRG_F32=1`): literal pecahan jadi `f32` dari teksnya kalau nilai yang dicocokkan `f32`.
+                if let (true, Some(f)) = (crate::interpreter::konversi::f32_sungguhan(), crate::interpreter::konversi::lit_f32(lit)) {
+                    let ci = self.chunk.add_constant(VmValue::F32(f));
+                    self.chunk.emit_arg(OpCode::LiteralF32, ci);
+                }
                 self.chunk.emit(OpCode::Eq);
                 failures.push(self.chunk.emit_jump(OpCode::JumpFalse));
                 Ok(())

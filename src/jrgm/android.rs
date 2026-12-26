@@ -123,7 +123,11 @@ fn kumpul_proyek(dir: &Path, awalan: &str, abaikan: &[String], keluar: &mut Vec<
         if dilewati(&nama) { continue; }
         let di = if awalan.is_empty() { nama.clone() } else { format!("{}/{}", awalan, nama) };
         if diabaikan(&di, abaikan) { continue; }
-        if p.is_dir() { kumpul_proyek(&p, &di, abaikan, keluar) } else { keluar.push((di, p)) }
+        if p.is_dir() {
+            if super::dependensi::direktori_asli(&p) { kumpul_proyek(&p, &di, abaikan, keluar) }
+        } else {
+            keluar.push((di, p))
+        }
     }
 }
 
@@ -168,7 +172,7 @@ pub(crate) fn bangun_apk(akar: &Path, m: &Manifest, opsi: &OpsiApk, tujuan: &Pat
     tambah_path_dependensi(akar, &mut jalur)?;
     jalur.dedup();
     let ir = crate::llvm::generate_ir_dgn_jalur(&ast,
-        crate::llvm::codegen::CodegenOptions { fast_math: false, full_buffered_stdout: false, ptr32: false, bebas: false }, &jalur)
+        crate::llvm::codegen::CodegenOptions { fast_math: false, debug: false, full_buffered_stdout: false, ptr32: false, bebas: false, fp128_bawaan: true, rekursi_tabel: true }, &jalur)
         .map_err(|errs| {
             let g: Vec<_> = errs.iter().map(|e| crate::llvm::galat::GalatLlvm::dari_pesan(e)).collect();
             crate::diag::laporkan_llvm(&mut peta, &g);

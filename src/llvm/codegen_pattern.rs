@@ -50,14 +50,31 @@ impl Codegen {
     pub(crate) fn tipe_hasil_arm_dgn(
         &self, arms: &[MatchArm], skrutini: Option<&JrgType>,
     ) -> Option<JrgType> {
+        let mut pertama: Option<JrgType> = None;
         for arm in arms {
             if let Some(t) = self.tipe_arm(arm, skrutini) {
                 if t != JrgType::Unit && t != JrgType::Never {
-                    return Some(t);
+                    // Lengan literal bulat (`None => 0`, bentuk `??`) tidak memutuskan sendiri: lengan bulat lain
+                    // ikut, di tipe yang memuat keduanya — dulu `o ?? 0` atas `Option<i128>` dipaksa ke `int`.
+                    if t.is_int() && Self::ekor_literal_bulat(arm) {
+                        pertama.get_or_insert(t);
+                        continue;
+                    }
+                    return Some(match &pertama {
+                        Some(p) if t.is_int() => Codegen::int_bersama(p, &t).unwrap_or(t),
+                        Some(p) => p.clone(),
+                        None => t,
+                    });
                 }
             }
         }
-        None
+        pertama
+    }
+
+    fn ekor_literal_bulat(arm: &MatchArm) -> bool {
+        let ekor = match &arm.body { MatchBody::Expr(e) => Some(&**e), MatchBody::Block(b) => b.tail.as_deref() };
+        matches!(ekor, Some(Expr::Literal(LitKind::Int(..), _)))
+            || matches!(ekor, Some(Expr::Unary { op: UnaryOp::Neg, expr, .. }) if matches!(&**expr, Expr::Literal(LitKind::Int(..), _)))
     }
 
     /// Tipe hasil satu lengan yang terbaca sekilas.
@@ -214,6 +231,7 @@ impl Codegen {
         for (i, arm) in arms.iter().enumerate() {
             let next_lbl = if rencana.is_some() && i + 1 == n { tak_lbl.clone() } else { self.fresh_label("match.next.") };
             self.push_scope();
+            let mut lama_pindah: Option<Option<String>> = None;
             // Lengan yang PASTI tidak cocok (`Some(n)` atas dict) tidak diturunkan: pengikatnya tidak pernah ada.
             if rencana.is_none() && !arm.patterns.is_empty() && arm.patterns.iter().all(|p| Self::pola_varian_mustahil(p, &sty)) {
                 self.terminate(format!("br label %{}", next_lbl));
@@ -223,15 +241,28 @@ impl Codegen {
                     if i > 0 { self.terminate("unreachable".to_string()); }
                     self.start_block(arm_lbl[i].clone());
                 } else {
-                    self.try_arm(arm, &splace, &sty, &next_lbl)?;
+                    // Dipulihkan sesudah lengan, bukan dinolkan: `match` bersarang di lengan luar tidak boleh menghapus
+                    // penanda luar sebelum `c = r`-nya tercapai.
+                    let baru = self.pola_pindah_lengan(scrutinee, arm);
+                    lama_pindah = Some(std::mem::replace(&mut self.pola_pindah, baru));
+                    let lengan = self.catat_lengan(arm.span);
+                    let luar = std::mem::replace(&mut self.debug_lengan, lengan);
+                    let r = self.try_arm(arm, &splace, &sty, &next_lbl);
+                    self.debug_lengan = luar;
+                    if r.is_err() { self.pola_pindah = lama_pindah.take().flatten(); }
+                    r?;
                 }
                 let bv = match &arm.body {
-                    MatchBody::Expr(e) => self.codegen_expr(e, if need_result { Some(&result_ty) } else { None })?,
-                    MatchBody::Block(b) => self.codegen_block_expr(b, if need_result { Some(&result_ty) } else { None })?,
+                    MatchBody::Expr(e) => self.codegen_expr(e, if need_result { Some(&result_ty) } else { None }),
+                    MatchBody::Block(b) => self.codegen_block_expr(b, if need_result { Some(&result_ty) } else { None }),
                 };
+                if let Some(l) = lama_pindah.take() { self.pola_pindah = l; }
+                let bv = bv?;
                 if !need_result && rekam && !self.is_terminated() && !matches!(bv.ty, JrgType::Unit | JrgType::Never) {
                     self.lengan_terlihat = Some(match &self.lengan_terlihat {
-                        Some(lama) => super::codegen_any::satukan_jenis(lama, &bv.ty),
+                        // Bulat beda lebar/tanda (`None => 0` lawan `Some(v)` ber-`i128`): tipe yang memuat keduanya.
+                        Some(lama) => Codegen::int_bersama(lama, &bv.ty)
+                            .unwrap_or_else(|| super::codegen_any::satukan_jenis(lama, &bv.ty)),
                         None => bv.ty.clone(),
                     });
                 }
@@ -278,6 +309,42 @@ impl Codegen {
         }
     }
 
+    /// `match c { P(.., r) => { ..; c = r } }`: `r` diikat tanpa salinan dan `c = r` memindahnya (#1390). Syarat: `c` lokal
+    /// polos, satu pola tanpa guard, `c = r` pernyataan langsung di blok lengan, dan tak ada pernyataan lain (atau ekor
+    /// blok, atau closure) yang menyebut `c` maupun `r`.
+    fn pola_pindah_lengan(&self, scrutinee: &Expr, arm: &MatchArm) -> Option<String> {
+        let Expr::Ident(c, _) = scrutinee else { return None };
+        if c == "self" || self.tangkapan.contains(c) || self.pinjaman.contains(c) || !self.akar_lokal_polos(scrutinee) { return None; }
+        let (MatchBody::Block(b), None, [pola]) = (&arm.body, &arm.guard, arm.patterns.as_slice()) else { return None };
+        // Pola `|` mengikat lewat tempat bersama, bukan payload `c` langsung: tidak dipindah (sejak `kumpul_nama_pola`
+        // mengumpulkan nama cabang pertamanya, Bayu 2026-12-16; dulu nol nama, jadi memang tak pernah dipindah).
+        if matches!(pola, Pattern::Or { .. }) { return None; }
+        let mut pengikat = Vec::new();
+        crate::parser::kumpul_nama_pola(pola, &mut pengikat);
+        let sebut = |st: &Stmt| {
+            let mut m = std::collections::HashSet::new();
+            crate::interpreter::capture::kumpul_nama_blok(&Block { stmts: vec![st.clone()], tail: None, span: b.span }, &mut m);
+            m
+        };
+        let mut r = None;
+        for st in &b.stmts {
+            let m = sebut(st);
+            if !m.contains(c.as_str()) { continue; }
+            if r.is_some() { return None; }
+            let Stmt::Assign(a) = st else { return None };
+            let ([Expr::Ident(t, _)], AssignOp::Eq, [Expr::Ident(v, _)]) = (a.targets.as_slice(), &a.op, a.values.as_slice()) else { return None };
+            if t != c || !pengikat.iter().any(|p| p == v) { return None; }
+            r = Some(v.clone());
+        }
+        let r = r?;
+        if b.stmts.iter().filter(|st| sebut(st).contains(r.as_str())).count() != 1 { return None; }
+        if let Some(e) = &b.tail {
+            let m = crate::interpreter::capture::names_mentioned(e);
+            if m.contains(c.as_str()) || m.contains(r.as_str()) { return None; }
+        }
+        Some(r)
+    }
+
     /// Nilai kasus per lengan kalau `match` atas `int` bisa jadi satu `switch`: tiap lengan tanpa guard berpola literal
     /// bulat tak negatif, rentang literal paling lebar 256, atau alternatifnya; `_` cuma di lengan terakhir. Nilai yang
     /// sudah dimiliki lengan sebelumnya dibuang (lengan pertama yang cocok menang). `bool` kedua: lengan terakhir `_`.
@@ -285,7 +352,7 @@ impl Codegen {
         if *sty != JrgType::I64 || arms.len() < 2 { return None; }
         fn kumpul(p: &Pattern, keluar: &mut Vec<i64>) -> Option<()> {
             let bulat = |p: &Pattern| match p {
-                Pattern::Literal { lit: LitKind::Int(n), .. } if *n <= i64::MAX as u128 => Some(*n as i64),
+                Pattern::Literal { lit: LitKind::Int(n, _), .. } if *n <= i64::MAX as u128 => Some(*n as i64),
                 _ => None,
             };
             match p {
@@ -584,8 +651,9 @@ impl Codegen {
                     }
                     let v = self.load_place(place, ty);
                     // Nama baru = pemilik baru: tanpa salinan, menulis ke nama ini (atau
-                    // mengembalikannya) mengubah nilai yang dicocokkan.
-                    let v = if self.butuh_salin(ty) { self.salin_dalam(&v) } else { v };
+                    // mengembalikannya) mengubah nilai yang dicocokkan. Kecuali `pola_pindah` (#1390).
+                    let pindah = self.pola_pindah.as_deref() == Some(name.as_str());
+                    let v = if self.butuh_salin(ty) && !pindah { self.salin_dalam(&v) } else { v };
                     let slot = self.alloca_local(name, ty.clone());
                     if *ty != JrgType::Unit {
                         self.emit(format!("store {} {}, ptr {}", ty.llvm_ty(), v.text, slot));
@@ -841,7 +909,12 @@ impl Codegen {
         self.emit(format!("store i1 false, ptr {}", hasil));
         let l_end = self.fresh_label("pany.end.");
         let golongan: Vec<(i32, JrgType, bool)> = match contoh {
-            LitKind::Int(_) | LitKind::Float(_) => vec![(TAG_INT, JrgType::I64, !semua_bulat), (TAG_FLOAT, JrgType::F64, false)],
+            LitKind::Int(_, _) | LitKind::Float(_, _) => {
+                let mut g = vec![(TAG_INT, JrgType::int_bawaan(), !semua_bulat), (TAG_FLOAT, JrgType::pecahan_bawaan(), false)];
+                // `f32` bertag: literalnya dibulatkan ke `f32` (aturan L), jadi `0.1 =>` cocok dengan `0.1 as f32`.
+                if crate::interpreter::konversi::f32_sungguhan() { g.push((super::codegen_any::TAG_F32, JrgType::F32, false)); }
+                g
+            }
             LitKind::Bool(_) => vec![(TAG_BOOL, JrgType::Bool, false)],
             LitKind::Str(_) | LitKind::RawStr(_) => vec![(TAG_STR, JrgType::Str, false)],
             LitKind::Rune(_) => vec![(TAG_RUNE, JrgType::Rune, false)],
@@ -875,11 +948,11 @@ impl Codegen {
         if *ty == JrgType::Any {
             let batas: Vec<LitKind> = [lo, hi].iter().filter_map(|b| b.as_ref().and_then(|p| extract_lit(p).ok())).collect();
             let Some(contoh) = batas.first().cloned() else { return Ok("true".to_string()); };
-            let bulat = batas.iter().all(|l| matches!(l, LitKind::Int(_)));
+            let bulat = batas.iter().all(|l| matches!(l, LitKind::Int(_, _)));
             return self.kondisi_pola_any(&contoh, bulat, place, &|cg, p, t| cg.range_pattern_cond(lo, hi, inclusive, p, t));
         }
         // Bilangan bulat lawan batas PECAHAN: dibandingkan sebagai pecahan, seperti dua mesin lain.
-        let pecah = [lo, hi].iter().any(|b| b.as_ref().is_some_and(|p| matches!(extract_lit(p), Ok(LitKind::Float(_)))));
+        let pecah = [lo, hi].iter().any(|b| b.as_ref().is_some_and(|p| matches!(extract_lit(p), Ok(LitKind::Float(_, _)))));
         if ty.is_int() && pecah {
             let v = self.load_place(place, ty);
             let (d, tempat) = (self.fresh("rpf."), self.alloca_typed("rpfp.", &JrgType::F64));
@@ -893,7 +966,7 @@ impl Codegen {
         // Batas bulat dibandingkan dengan jangkauan tipe nilainya SAAT KOMPILASI: yang di luar jangkauan memutuskan
         // sendiri, bukan dipotong ke lebar tipe (`-10..=-1` atas `u8` dulu jadi `246..=255`) — AGI-20261120-01.
         let jangkau = ty.is_int().then(|| super::codegen_konversi::jangkauan(ty));
-        let bulat = |lit: &LitKind| match lit { LitKind::Int(n) => Some(*n as i128), _ => None };
+        let bulat = |lit: &LitKind| match lit { LitKind::Int(n, _) => Some(*n as i128), _ => None };
         let lo = match (lo, jangkau) {
             (Some(l), Some((tmin, tmax))) => match bulat(&extract_lit(l)?) {
                 Some(x) if x > tmax => return Ok("false".to_string()),
@@ -987,11 +1060,11 @@ impl Codegen {
             }
             match (segments[0].as_str(), segments[1].as_str()) {
                 // Daftarnya sengaja LENGKAP sesuai yang ada di dua backend lain.
-                ("math", "PI") => return Ok(Val { text: fmt_hexfloat(std::f64::consts::PI), ty: JrgType::F64 }),
-                ("math", "E") => return Ok(Val { text: fmt_hexfloat(std::f64::consts::E), ty: JrgType::F64 }),
-                ("math", "TAU") => return Ok(Val { text: fmt_hexfloat(std::f64::consts::TAU), ty: JrgType::F64 }),
-                ("math", "INF") => return Ok(Val { text: fmt_hexfloat(f64::INFINITY), ty: JrgType::F64 }),
-                ("math", "NAN") => return Ok(Val { text: fmt_hexfloat(f64::NAN), ty: JrgType::F64 }),
+                ("math", "PI") => return Ok(Val { text: fmt_hexfloat(std::f64::consts::PI), ty: JrgType::pecahan_bawaan() }),
+                ("math", "E") => return Ok(Val { text: fmt_hexfloat(std::f64::consts::E), ty: JrgType::pecahan_bawaan() }),
+                ("math", "TAU") => return Ok(Val { text: fmt_hexfloat(std::f64::consts::TAU), ty: JrgType::pecahan_bawaan() }),
+                ("math", "INF") => return Ok(Val { text: fmt_hexfloat(f64::INFINITY), ty: JrgType::pecahan_bawaan() }),
+                ("math", "NAN") => return Ok(Val { text: fmt_hexfloat(f64::NAN), ty: JrgType::pecahan_bawaan() }),
                 // `Option::None` berkualifikasi: aturan yang sama dengan `None` telanjang.
                 ("Option", "None") => {
                     let t = match _expected {
@@ -1157,10 +1230,10 @@ fn extract_lit(p: &Pattern) -> Result<LitKind, String> {
 fn lit_operand(lit: &LitKind, ty: &JrgType) -> Result<String, String> {
     match lit {
         // Literal negatif disimpan sebagai pola bit `u128`: dibaca bertanda, tidak pernah `u128 as f64`.
-        LitKind::Int(n) => {
+        LitKind::Int(n, _) => {
             if ty.is_float() { Ok(fmt_hexfloat(*n as i128 as f64)) } else { Ok((*n as i128).to_string()) }
         }
-        LitKind::Float(f) => Ok(fmt_hexfloat(*f)),
+        LitKind::Float(f, _) => Ok(fmt_hexfloat(*f)),
         LitKind::Rune(c) => Ok((*c as u32).to_string()),
         _ => Err("batas pola range harus literal angka/rune".into()),
     }

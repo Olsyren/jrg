@@ -139,6 +139,10 @@ pub type Field = Bersama<HashMap<String, Value>>;
 pub enum Value {
     Int(i128),
     Float(f64),
+    /// Pecahan 32 bit (`f32` tertulis, rencana pecahan P2, hanya di bawah `JRG_F32=1`).
+    F32(f32),
+    /// Pecahan 128 bit (`f128` tertulis, P4.4–P4.5): pola bit, tiap operasi lewat `crate::f128`.
+    F128(u128),
     Bool(bool),
     Rune(char),
     Str(std::sync::Arc<String>),
@@ -185,6 +189,9 @@ pub enum Value {
     JsObj(crate::ffi::javascript::JsRef),
     /// Handle ke sebuah nilai yang tinggal di worker PHP.
     PhpObj(crate::ffi::php::PhpRef),
+    /// Vektor SIMD (P3, `JRG_SIMD=1`): `Arc<Lajur>` yang SAMA dengan `VmValue::Vektor` — nilai, tanpa alias (tulis lajur
+    /// lewat `Arc::make_mut`), jembatan O(1). Varian terakhir: operasinya di lengan cadangan.
+    Vektor(std::sync::Arc<crate::simd::Lajur>),
 }
 
 /// Channel acuan: `Antrean` dengan muatan `Value` — **definisi yang sama**
@@ -255,6 +262,9 @@ impl Value {
         match self {
             Value::Int(_)                 => "int".to_string(),
             Value::Float(_)               => "float".to_string(),
+            Value::F32(_)                 => "f32".to_string(),
+            Value::F128(_)                => "f128".to_string(),
+            Value::Vektor(v)              => v.jenis.nama().to_string(),
             Value::Bool(_)                => "bool".to_string(),
             Value::Rune(_)                => "rune".to_string(),
             Value::Str(_)                 => "string".to_string(),
@@ -301,6 +311,9 @@ impl fmt::Display for Value {
                 if n.fract() == 0.0 && n.is_finite() { write!(f, "{:.1}", n) }
                 else { write!(f, "{}", n) }
             }
+            Value::F32(n)    => f.write_str(&crate::json_inti::tampil_f32(*n)),
+            Value::F128(n)   => f.write_str(&crate::f128::tampil(*n)),
+            Value::Vektor(v) => write!(f, "{}", v),
             Value::Bool(b)   => write!(f, "{}", b),
             Value::Nd(a)     => write!(f, "{}", a),
             Value::Rune(c)   => write!(f, "{}", c),
@@ -1589,6 +1602,11 @@ pub fn pesan_nama_tak_dikenal(nama: &str, saran: Option<&str>) -> String {
     if let Some(padanan) = padanan_bahasa_lain(nama) {
         return format!("`{}` bukan nama di JRG — {}", nama, padanan);
     }
+    // Penanda SIMD (`m32x4` dkk.) tipe sah tanpa konstruktor: ia lahir dari bandingan lajur.
+    if crate::simd::simd_sungguhan()
+        && crate::simd::Jenis::dari_nama(nama).is_some_and(|j| j.isi == crate::simd::Isi::Penanda) {
+        return format!("penanda `{}` tidak punya konstruktor — ia lahir dari bandingan lajur (`a.lanes_lt(b)`, `lanes_eq`, …)", nama);
+    }
     match saran {
         Some(s) => format!(
             "variabel `{}` belum dikenal — maksudnya `{}`? kalau bukan, cek lagi \
@@ -1765,6 +1783,9 @@ pub struct JrgFunction {
     /// Tipe yang "di dalamnya" badan ini berjalan, untuk aturan field privat — LEKSIKAL,
     /// sama dengan `Chunk::tipe_self` di VM. `None` untuk fungsi biasa.
     pub ruang: Option<std::sync::Arc<String>>,
+    /// Anotasi parameter dan kembalian yang memuat `f32` (titik N3/N4, rencana pecahan) — `None` untuk hampir semua
+    /// fungsi: diisi cuma di bawah `JRG_F32=1` kalau ada anotasi `f32`, jadi pemanggilan lain cuma memeriksa `None`.
+    pub bentuk_f32: Option<std::sync::Arc<(Vec<Option<crate::parser::TypeExpr>>, Option<crate::parser::TypeExpr>)>>,
 }
 
 

@@ -34,10 +34,14 @@ fn jalankan(src: &str, arg: &[&str], env: &[(&str, &str)]) -> Hasil {
     }
 }
 
+/// `--jit` dibekukan dan menolak `f128` dengan kalimatnya sendiri (P4.5, diuji `f128_di_acuan_sama_dengan_llvm`),
+/// jadi kasus tabel yang menyebut `f128` tidak dijalankan lewat sini.
+fn bukan_f128(src: &str) -> bool { !src.contains("f128") }
+
 #[test]
 fn paritas_lewat_jit() {
     let mut gagal = Vec::new();
-    for (nama, src) in PARITAS {
+    for (nama, src) in PARITAS.iter().filter(|k| bukan_f128(k.1)) {
         let i = jalankan(src, &[], &[]);
         let j = jit_sama(src, &i, &[]);
         if i.sukses != j.sukses || i.stdout != j.stdout {
@@ -94,7 +98,7 @@ const STRES: (&str, &str) = ("JRG_JIT_AMBANG", "0");
 #[test]
 fn paritas_lewat_jit_stres() {
     let mut gagal = Vec::new();
-    for (nama, src) in PARITAS {
+    for (nama, src) in PARITAS.iter().filter(|k| bukan_f128(k.1)) {
         let i = jalankan(src, &[], &[]);
         let j = jit_sama(src, &i, &[STRES]);
         if i.sukses != j.sukses || i.stdout != j.stdout {
@@ -146,7 +150,7 @@ const ACAK: (&str, &str) = ("JRG_JIT_STRES", "deopt-acak");
 #[test]
 fn paritas_lewat_jit_deopt_acak() {
     let mut gagal = Vec::new();
-    for (nama, src) in PARITAS {
+    for (nama, src) in PARITAS.iter().filter(|k| bukan_f128(k.1)) {
         let i = jalankan(src, &[], &[]);
         let j = jit_sama(src, &i, &[STRES, ACAK]);
         if i.sukses != j.sukses || i.stdout != j.stdout {
@@ -187,7 +191,7 @@ const MODE_PAKSA: [&[(&str, &str)]; 2] = [&[STRES], &[STRES, ACAK]];
 #[test]
 fn paritas_llvm_lewat_jit() {
     let mut gagal = Vec::new();
-    for (nama, src) in PARITAS_LLVM {
+    for (nama, src) in PARITAS_LLVM.iter().filter(|k| bukan_f128(k.1)) {
         let i = jalankan(src, &[], &[]);
         for env in MODE_PAKSA {
             let j = jalankan(src, &["--jit"], env);
@@ -204,7 +208,7 @@ fn paritas_llvm_lewat_jit() {
 #[test]
 fn gagal_saat_jalan_sama_di_jit() {
     let mut gagal = Vec::new();
-    for (nama, src, _, memuat) in GAGAL_SAAT_JALAN {
+    for (nama, src, _, memuat) in GAGAL_SAAT_JALAN.iter().filter(|k| bukan_f128(k.1)) {
         let i = jalankan(src, &[], &[]);
         let v = jalankan(src, &["--vm"], &[]);
         for env in MODE_PAKSA {
@@ -3574,7 +3578,7 @@ const JIR: (&str, &str) = ("JRG_JIT_JIR", "paksa");
 #[test]
 fn paritas_lewat_jir() {
     let mut gagal = Vec::new();
-    for (nama, src) in PARITAS {
+    for (nama, src) in PARITAS.iter().filter(|k| bukan_f128(k.1)) {
         let i = jalankan(src, &[], &[]);
         let j = jit_sama(src, &i, &[STRES, JIR]);
         if i.sukses != j.sukses || i.stdout != j.stdout {
@@ -3590,7 +3594,7 @@ fn paritas_lewat_jir() {
 #[test]
 fn paritas_lewat_penurun_langsung() {
     let mut gagal = Vec::new();
-    for (nama, src) in PARITAS {
+    for (nama, src) in PARITAS.iter().filter(|k| bukan_f128(k.1)) {
         let i = jalankan(src, &[], &[]);
         let j = jit_sama(src, &i, &[STRES, ("JRG_JIT_JIR", "mati")]);
         if i.sukses != j.sukses || i.stdout != j.stdout {
@@ -5584,4 +5588,100 @@ fn bulat_lawan_pecahan_tepat_di_kode_native() {
         assert_eq!((v.sukses, &v.stdout, &v.stderr), (j.sukses, &j.stdout, &j.stderr), "{env:?}");
     }
     sama_dengan_interpreter(BANDING_BULAT_PECAHAN);
+}
+
+/// Aturan L dan titik N `f32` di bawah `--jit`: `Sempit`/`LiteralF32` atas skalar native tanpa kerja cuma kalau
+/// tempatnya BUKAN `f32` — parameter, kembalian dan `let` beranotasi `f32` tetap menyempit, sama dengan `--vm`.
+const F32_SEMPIT: &str = r#"
+package main
+fn setengah(x: f32) -> f32 { x / 2.0 }
+fn lebar(x: float) -> float { x * 0.1 }
+pub fn main() {
+    var a = 0.0
+    var b = 0.0
+    for i in 0..400 {
+        a = a + setengah(i as float + 0.1)
+        b = b + lebar(i)
+        let c: f32 = i as float * 0.1
+        if (i == 399) { wok(c, typeof(c), setengah(3), typeof(setengah(1.0))) }
+    }
+    wok(a, b, typeof(a))
+}
+"#;
+
+#[test]
+fn f32_tetap_menyempit_di_jit() {
+    let v = jalankan(F32_SEMPIT, &["--vm"], &[]);
+    assert!(v.sukses && v.stdout.contains("f32"), "{}", v.stdout);
+    for env in [&[STRES][..], &[STRES, ACAK][..], &[][..]] {
+        let j = jalankan(F32_SEMPIT, &["--jit"], env);
+        assert_eq!((v.sukses, &v.stdout, &v.stderr), (j.sukses, &j.stdout, &j.stderr), "{env:?}");
+    }
+    let j = jalankan(F32_SEMPIT, &["--jit"], &[STRES, ("JRG_JIT_STRES", "1"), ("JRG_JIT_LOG", "ringkas")]);
+    assert!(j.stderr.contains("lebar"), "{}", j.stderr);
+}
+
+/// AGI-20261203-15: alamat elemen tercatat (`elem_tb`) yang lahir sesudah blok lain mengganti lariknya dulu dipakai
+/// lagi atas larik yang sudah dilepas (UAF baca dan tulis); potret penyimpanan kini harus sama.
+#[test]
+fn alamat_elemen_basi_tidak_dipakai_sesudah_larik_diganti() {
+    let src = r#"fn uaf_baca(i: int, k: int) -> int {
+    var a = [10, 20, 30, 40]
+    var s = 0
+    var j = 0
+    while j < k {
+        if j != 1 {
+            if j == 2 {
+                return a[i]
+            } else {
+                s = s + a[i]
+            }
+        } else {
+            a = [99, 88, 77, 66]
+            s = s + a[1]
+        }
+        j = j + 1
+    }
+    return s
+}
+
+fn uaf_tulis(i: int, k: int) -> (int, int) {
+    var a = [10, 20, 30, 40]
+    var s = 0
+    var j = 0
+    while j < k {
+        if j != 1 {
+            if j == 2 {
+                a[i] = 777
+                return (a[0], a[i])
+            } else {
+                s = s + a[i]
+            }
+        } else {
+            a = [99, 88, 77, 66]
+            s = s + a[1]
+        }
+        j = j + 1
+    }
+    return (0, s)
+}
+
+fn main() {
+    var t = 0
+    while t < 6 {
+        let r1 = uaf_baca(0, 3)
+        let r2 = uaf_tulis(0, 3)
+        if t == 5 {
+            wok("uaf_baca=" + str(r1) + " uaf_tulis=" + str(r2))
+        }
+        t = t + 1
+    }
+}
+"#;
+    let i = jalankan(src, &[], &[]);
+    assert_eq!(i.stdout, "uaf_baca=99 uaf_tulis=(777, 777)");
+    for env in [&[][..], &[STRES][..]] {
+        let j = jalankan(src, &["--jit"], env);
+        assert_eq!((i.sukses, &i.stdout), (j.sukses, &j.stdout), "--jit {:?}", env);
+    }
 }

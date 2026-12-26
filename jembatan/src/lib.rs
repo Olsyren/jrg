@@ -30,6 +30,20 @@ pub struct Kait {
     id: extern "C" fn() -> usize,
     /// Masih ada korutin lain yang siap atau tidur (`jrg_ko_siap_lain`).
     siap_lain: extern "C" fn() -> i64,
+    /// Kotak titipan baru dan perkiraan bitanya: dicatat biner supaya pemulihan arena bisa melepasnya
+    /// (`jrg_titipan_catat`), dan bitanya ikut ambang evakuasi.
+    catat: extern "C" fn(*mut u8, i64),
+    /// Wilayah pribadi korutin (`jrg_wil_*`): fungsi program yang terbukti bersih dijalankan di sana, dan wilayahnya
+    /// dikosongkan sesudah hasilnya disalin — atau diadopsi arena bersama kalau sebuah fungsi program ikut lolos.
+    wil_masuk: extern "C" fn() -> u8,
+    wil_tutup: unsafe extern "C" fn(*mut u8),
+    wil_lepas: unsafe extern "C" fn(*mut u8),
+    /// Pelayanan `dok::serve` (`jrg_layan_*`): tandai korutin penunggunya, luncurkan korutin handler, dan awal/akhir tiap
+    /// fungsi program — sesudah handler terakhir selesai, `var` modul diboyong dan arenanya dipulihkan.
+    layan_tanda: extern "C" fn(i32) -> i32,
+    layan_luncur: extern "C" fn(extern "C" fn(*mut u8), *mut u8),
+    layan_mulai: extern "C" fn(i64),
+    layan_akhir: extern "C" fn(i64, i32),
 }
 
 /// Korutin yang dibuat jembatan untuk menjalankan fungsi program atas nama aktor lain (callback `ptr::update`):
@@ -56,16 +70,20 @@ const TANDA_ENUM: &str = "\u{1}enum";
 const TANDA_VARIAN: &str = "\u{1}varian";
 const TANDA_ISI: &str = "\u{1}isi";
 const TANDA_PRIVAT: &str = "\u{1}privat";
+const TANDA_VEKTOR: &str = "\u{1}vektor";
 const TAG_BURAM: i32 = 10;
 
 const PESAN_MILIK_PROGRAM: &str = "nilai milik program (struct, enum, tuple, atau fungsi) tidak bisa diserahkan ke builtin ini dari backend `--emit-llvm` — ini celah backend, bukan salah programmu\n  bantuan: serahkan isinya sebagai dict, array, atau teks";
 
 fn kotak(tag: i32, a: u64, b: u64) -> KotakAny { KotakAny { tag, sela: 0, a, b } }
 
-fn bocorkan(s: &str) -> (u64, u64) {
+/// Teks hasil jembatan di arena biner (`k.alloc`), seperti teks lain milik program: ikut dibebaskan pemulihan arena.
+/// Dulu `Box::leak` di heap pustaka, yang tak pernah dibebaskan (AGI-20261217-01). Cuma dipanggil di thread program.
+fn bocorkan(s: &str, k: &Kait) -> (u64, u64) {
     if s.is_empty() { return (1, 0); }
-    let b: &'static mut [u8] = Box::leak(s.as_bytes().to_vec().into_boxed_slice());
-    (b.as_ptr() as u64, b.len() as u64)
+    let p = (k.alloc)(s.len() as i64, 1);
+    unsafe { std::ptr::copy_nonoverlapping(s.as_ptr(), p, s.len()); }
+    (p as u64, s.len() as u64)
 }
 
 unsafe fn teks<'a>(p: u64, n: u64) -> &'a str {
@@ -83,7 +101,7 @@ const SARANG_DALAM: usize = 1000;
 
 enum Rakit { Arr(Vec<VmValue>, *const KotakAny, usize, usize), Map(Peta, *const u8, usize, usize, String) }
 #[derive(Default)]
-struct Peta { m: HashMap<String, VmValue>, nama_struct: Option<String>, nama_enum: Option<String>, varian: Option<String>, tuple: bool, bertanda: bool, privat: Option<String> }
+struct Peta { m: HashMap<String, VmValue>, nama_struct: Option<String>, nama_enum: Option<String>, varian: Option<String>, vektor: Option<String>, tuple: bool, bertanda: bool, privat: Option<String> }
 
 impl Peta {
     fn isi(&mut self, nama: String, nilai: VmValue) {
@@ -93,6 +111,9 @@ impl Peta {
             if let VmValue::Str(t) = &nilai { self.nama_struct = Some(t.to_string()); return; }
         }
         if nama == TANDA_TUPLE { self.tuple = true; return; }
+        if nama == TANDA_VEKTOR {
+            if let VmValue::Str(t) = &nilai { self.vektor = Some(t.to_string()); return; }
+        }
         if nama == TANDA_PRIVAT {
             if let VmValue::Str(t) = &nilai { self.privat = Some(t.to_string()); return; }
         }
@@ -107,6 +128,21 @@ impl Peta {
     fn jadi(mut self) -> VmValue {
         if let (Some(e), Some(v)) = (&self.nama_enum, &self.varian) {
             return VmValue::varian(e, v, self.m.remove(TANDA_ISI));
+        }
+        // Vektor SIMD (`llvm::codegen_jembatan::TANDA_VEKTOR`): lajur `0`.. ditulis ke vektor jenisnya.
+        if let Some(j) = self.vektor.as_deref().and_then(jrgc::simd::Jenis::dari_nama) {
+            let mut l = jrgc::simd::Lajur::nol(j);
+            for i in 0..j.n as usize {
+                let s = match self.m.remove(&i.to_string()) {
+                    Some(VmValue::Int(x)) => jrgc::simd::Skalar::Bulat(x),
+                    Some(VmValue::Float(x)) => jrgc::simd::Skalar::F64(x),
+                    Some(VmValue::F32(x)) => jrgc::simd::Skalar::F32(x),
+                    Some(VmValue::Bool(x)) => jrgc::simd::Skalar::Bool(x),
+                    _ => continue,
+                };
+                let _ = l.tulis(i, s);
+            }
+            return VmValue::Vektor(std::sync::Arc::new(std::sync::Mutex::new(l)));
         }
         if self.tuple {
             return VmValue::tuple((0..self.m.len()).map(|i| self.m.remove(&i.to_string()).unwrap_or(VmValue::Nil)).collect());
@@ -137,6 +173,8 @@ unsafe fn turun(a: &KotakAny, k: &Kait, tumpuk: &mut Vec<Rakit>, simpan: &mut Ve
         1 => VmValue::Bool(a.a & 255 != 0),
         2 => VmValue::Int(a.a as i64 as i128),
         3 => VmValue::Float(f64::from_bits(a.a)),
+        // `TAG_F32` (aturan T rencana pecahan): payload bit `f64` dari nilai tepatnya.
+        13 => VmValue::F32(f64::from_bits(a.a) as f32),
         4 => char::from_u32(a.a as u32).map(VmValue::Rune).unwrap_or(VmValue::Nil),
         5 => VmValue::str(teks(a.a, a.b)),
         6 => {
@@ -154,7 +192,7 @@ unsafe fn turun(a: &KotakAny, k: &Kait, tumpuk: &mut Vec<Rakit>, simpan: &mut Ve
             return Ok(None);
         }
         TAG_TITIPAN => (*(a.a as *const VmValue)).clone(),
-        TAG_FUNGSI => fungsi_program(a.a as *const u8, k),
+        TAG_FUNGSI => { FUNGSI_LAHIR.with(|c| c.set(c.get() + 1)); fungsi_program(a.a as *const u8, k) }
         TAG_BURAM if k.buram.is_some() => {
             let mut o = Box::new(kotak(0, 0, 0));
             (k.buram.unwrap())(a, &mut *o);
@@ -163,6 +201,8 @@ unsafe fn turun(a: &KotakAny, k: &Kait, tumpuk: &mut Vec<Rakit>, simpan: &mut Ve
             simpan.push(o);
             return r;
         }
+        // `f128` (tag 14): pola bit di payload, sama dengan `VmValue::F128` (P4.4).
+        14 => VmValue::F128((a.a as u128) | ((a.b as u128) << 64)),
         // Struct/tuple/enum/fungsi milik program: tidak punya bentuk di sisi `jrgc`.
         _ => return Err(PESAN_MILIK_PROGRAM.to_string()),
     }))
@@ -241,13 +281,26 @@ fn pemblokir(nama: &str) -> bool {
 
 unsafe fn jalankan_fungsi(m: Mentah, args: &[VmValue]) -> Result<VmValue, String> {
     let k = &*m.1;
+    // Argumen, badan dan hasilnya lahir di wilayah pribadi; sesudah `dari_any` menyalinnya tak ada yang tersisa.
+    // Yang menulis `var` modul (ragam 2) jalan di arena bersama dan dibereskan pelayanan.
+    let ragam = *(m.0.add(24) as *const i64);
+    (k.layan_mulai)(ragam);
+    let mut buka = if ragam == 1 { (k.wil_masuk)() } else { 0 };
+    let lahir = FUNGSI_LAHIR.with(|c| c.get());
     let masuk: Vec<KotakAny> = args.iter().map(|x| ke_any(x, k)).collect();
     let mut out = kotak(0, 0, 0);
     let adaptor: Adaptor = std::mem::transmute(*(m.0.add(16) as *const usize));
     let r = adaptor(m.0, masuk.as_ptr(), masuk.len() as i64, &mut out);
-    if r < 0 { return Err(teks(out.a, out.b).to_string()); }
-    dari_any(&out, k)
+    let hasil = if r < 0 { Err(teks(out.a, out.b).to_string()) } else { dari_any(&out, k) };
+    drop(masuk);
+    // Fungsi program yang menyeberang selama itu menahan kotaknya: wilayahnya diadopsi, tidak dikosongkan.
+    let lolos = FUNGSI_LAHIR.with(|c| c.get()) != lahir;
+    if lolos { (k.wil_lepas)(&mut buka); } else { (k.wil_tutup)(&mut buka); }
+    (k.layan_akhir)(ragam, lolos as i32);
+    hasil
 }
+
+std::thread_local! { static FUNGSI_LAHIR: std::cell::Cell<u64> = const { std::cell::Cell::new(0) }; }
 
 /// Fungsi milik biner LLVM sebagai nilai VM: argumennya dikotak, adaptornya yang memanggil.
 /// Biner itu satu thread: panggilan dari thread lain dititipkan ke thread biner kalau ia sedang
@@ -312,6 +365,7 @@ extern "C" fn jalan_tugas(p: *mut u8) {
 
 fn layani(nama: &str, masuk: Vec<VmValue>, k: &Kait) -> Hasil {
     let (tx, rx) = std::sync::mpsc::channel::<Kirim<Hasil>>();
+    let serve = nama == "dok::serve";
     let (nama, masuk) = (nama.to_string(), Kirim(masuk));
     let aktor = aktor_efektif(k);
     AKTIF.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
@@ -324,6 +378,8 @@ fn layani(nama: &str, masuk: Vec<VmValue>, k: &Kait) -> Hasil {
         let _ = tx.send(Kirim(r));
     }));
     let mut buntu_sejak: Option<std::time::Instant> = None;
+    // Selain `dok::serve`: diam (2) selama cuma menunggu, kecuali korutin ini bagian pelayanan.
+    let tanda = (k.layan_tanda)(if serve { 1 } else { 2 });
     let hasil = loop {
         // Penunggu sel `ptr::` di thread pembantu yang tidak akan pernah dilepas: tidak ada korutin lain yang bisa maju.
         if jrgc::dok::ptr::ada_penunggu_sel() && (k.siap_lain)() == 0 {
@@ -339,7 +395,11 @@ fn layani(nama: &str, masuk: Vec<VmValue>, k: &Kait) -> Hasil {
         // Handler dari thread koneksi jadi korutin sendiri: yang menunggu (`ws_recv`, `sleep`, channel)
         // memberi giliran ke handler lain, bukan menumpuk `layani` di atas stack-nya (AGI-20261118-03).
         if let Some(Kirim((milik, t))) = tugas {
-            if milik { t(); } else { (k.luncur)(jalan_tugas, Box::into_raw(Box::new(t)) as *mut u8); }
+            if milik {
+                let kini = (k.layan_tanda)(tanda);
+                t();
+                (k.layan_tanda)(kini);
+            } else { (k.layan_luncur)(jalan_tugas, Box::into_raw(Box::new(t)) as *mut u8); }
             continue;
         }
         (k.serah)();
@@ -349,6 +409,7 @@ fn layani(nama: &str, masuk: Vec<VmValue>, k: &Kait) -> Hasil {
             Err(_) => break Ok(Some(Err("thread pembantu jembatan berhenti tanpa jawaban".to_string()))),
         }
     };
+    (k.layan_tanda)(tanda);
     AKTIF.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
     hasil
 }
@@ -364,11 +425,13 @@ unsafe fn ke_any(akar: &VmValue, k: &Kait) -> KotakAny {
             VmValue::Bool(b) => kotak(1, *b as u64, 0),
             VmValue::Int(n) => match i64::try_from(*n) {
                 Ok(x) => kotak(2, x as u64, 0),
-                Err(_) => titip(v),
+                Err(_) => titip(v, k),
             },
             VmValue::Float(f) => kotak(3, f.to_bits(), 0),
+            VmValue::F32(f) => kotak(13, (*f as f64).to_bits(), 0),
+            VmValue::F128(x) => kotak(14, *x as u64, (*x >> 64) as u64),
             VmValue::Rune(c) => kotak(4, *c as u64, 0),
-            VmValue::Str(s) => { let (p, n) = bocorkan(s); kotak(5, p, n) }
+            VmValue::Str(s) => { let (p, n) = bocorkan(s, k); kotak(5, p, n) }
             VmValue::Array(a) => {
                 let isi = a.lock().unwrap_or_else(|p| p.into_inner()).to_vec();
                 let buf = (k.alloc)((isi.len().max(1) * 24) as i64, 8) as *mut KotakAny;
@@ -381,7 +444,7 @@ unsafe fn ke_any(akar: &VmValue, k: &Kait) -> KotakAny {
                 tumpuk.push(Tulis::Dict(isi, Box::new(Dua { ptr: std::ptr::null_mut(), len: 0 }), 0));
                 return None;
             }
-            lain => titip(lain),
+            lain => titip(lain, k),
         })
     };
     let mut tumpuk: Vec<Tulis> = Vec::new();
@@ -392,7 +455,7 @@ unsafe fn ke_any(akar: &VmValue, k: &Kait) -> KotakAny {
                 None => return x,
                 Some(Tulis::Arr(_, buf, i)) => { buf.add(*i - 1).write(x); }
                 Some(Tulis::Dict(isi, d, i)) => {
-                    let (kp, kl) = bocorkan(&isi[*i - 1].0);
+                    let (kp, kl) = bocorkan(&isi[*i - 1].0, k);
                     let pas = (k.dict_tempat)(&mut **d, LANGKAH, 8, kp as *const u8, kl as i64);
                     (pas.add(16) as *mut KotakAny).write(x);
                 }
@@ -414,8 +477,11 @@ unsafe fn ke_any(akar: &VmValue, k: &Kait) -> KotakAny {
     }
 }
 
-fn titip(v: &VmValue) -> KotakAny {
-    kotak(TAG_TITIPAN, Box::into_raw(Box::new(v.clone())) as u64, 0)
+fn titip(v: &VmValue, k: &Kait) -> KotakAny {
+    let bita = match v { VmValue::Nd(a) => a.buf.len().saturating_mul(8).saturating_add(64), _ => 64 };
+    let p = Box::into_raw(Box::new(v.clone()));
+    (k.catat)(p as *mut u8, bita as i64);
+    kotak(TAG_TITIPAN, p as u64, 0)
 }
 
 /// Bebaskan satu kotak titipan (handle FFI yang tidak keluar dari bloknya); handle asingnya dilepas worker.
@@ -435,10 +501,12 @@ pub unsafe extern "C" fn jrg_jembatan_panggil(
     nama: *const u8, nl: i64, args: *const KotakAny, n: i64, out: *mut KotakAny, kait: *const Kait,
 ) -> i32 {
     let k = &*kait;
+    // Satu penampung stdout per proses: milik runtime biner, `host` di sini menulis langsung.
+    jrgc::host::stdout_langsung();
     #[cfg(target_os = "wasi")]
     let _jaga = JagaWasi::masuk();
     let nama = teks(nama as u64, nl as u64);
-    let gagal = |pesan: String| { let (p, l) = bocorkan(&jrgc::terjemah::t(&jrgc::ruang_tipe::bersih(&pesan))); kotak(5, p, l) };
+    let gagal = |pesan: String| { let (p, l) = bocorkan(&jrgc::terjemah::t(&jrgc::ruang_tipe::bersih(&pesan)), k); kotak(5, p, l) };
     // `::tampil` dan `::typeof`: tampilan dan nama tipe sebuah nilai titipan.
     // `::field`: `x.f` atas nilai titipan (struct milik `jrgc`, mis. `MousePos`).
     if nama == "::field" {
@@ -495,7 +563,7 @@ pub unsafe extern "C" fn jrg_jembatan_panggil(
                 _ => v.type_name().to_string(),
             }
         };
-        let (p, l) = bocorkan(&t);
+        let (p, l) = bocorkan(&t, k);
         out.write(kotak(5, p, l));
         return 0;
     }
@@ -583,7 +651,7 @@ fn batas_os() -> Option<(usize, usize)> {
 fn batas_os() -> Option<(usize, usize)> { None }
 
 unsafe fn tulis_hasil(nama: &str, hasil: Hasil, out: *mut KotakAny, k: &Kait) -> i32 {
-    let gagal = |pesan: String| { let (p, l) = bocorkan(&jrgc::terjemah::t(&jrgc::ruang_tipe::bersih(&pesan))); kotak(5, p, l) };
+    let gagal = |pesan: String| { let (p, l) = bocorkan(&jrgc::terjemah::t(&jrgc::ruang_tipe::bersih(&pesan)), k); kotak(5, p, l) };
     match hasil {
         Err(_) => { out.write(gagal(format!("`{}` panik di dalam jrgc — ini bug di jrgc, bukan di programmu", nama))); -1 }
         Ok(None) => { out.write(gagal(format!("`{}` tidak ada di pustaka standar", nama))); -1 }
@@ -730,3 +798,14 @@ pub extern "C" fn jrg_kanvas_saji_tutup(id: i64) { penyaji(id, |s| s.saji.tutup(
 pub extern "C" fn jrg_kanvas_saji_layar() -> i32 {
     jrgc::canvas::punya_jendela() as i32 | (jrgc::canvas::layar_sentuh() as i32) << 1
 }
+
+/// Penerjemah biner berpustaka (`llvm::terjemah::Jembatan::Pustaka`): runtime menyerahkan kalimat galat utuh ke `jrgc`
+/// (TABEL lengkap) alih-alih membawa tabelnya sendiri. Nama ekspornya bersidik (`build_sidik.rs`).
+unsafe fn terjemah_untuk_runtime(p: *const u8, n: i64, keluar: *mut i64) -> *const u8 {
+    let teks = std::str::from_utf8(std::slice::from_raw_parts(p, n.max(0) as usize)).unwrap_or("");
+    let s = jrgc::terjemah::terjemah_ke_en(teks);
+    *keluar = s.len() as i64;
+    Box::leak(s.into_boxed_str()).as_ptr()
+}
+
+include!(concat!(env!("OUT_DIR"), "/sidik_terjemah.rs"));

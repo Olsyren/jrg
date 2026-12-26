@@ -131,6 +131,22 @@ impl Vm {
         })
     }
 
+    /// Operator dengan sedikitnya satu sisi `f128` — padanan `Interpreter::f128_biner`, atas `crate::f128` yang sama.
+    /// `None` = bukan bilangan atau bukan operator pecahan: jatuh ke kalimat operator biasa.
+    #[cold]
+    #[inline(never)]
+    fn f128_biner(&self, bop: &crate::parser::BinaryOp, a: &VmValue, b: &VmValue) -> Option<Result<VmValue, String>> {
+        if let Some(r) = crate::f128::jawab_banding(bop, crate::vm::value::urutan_f128(a, b)?) {
+            return Some(Ok(VmValue::Bool(r)));
+        }
+        let (x, y) = crate::vm::value::pasangan_f128(a, b)?;
+        Some(match crate::f128::biner(bop, x, y)? {
+            Ok(crate::f128::Hasil::F128(r)) => Ok(VmValue::F128(r)),
+            Ok(crate::f128::Hasil::Bool(r)) => Ok(VmValue::Bool(r)),
+            Err(m) => Err(m),
+        })
+    }
+
     /// Aritmetika dan banding atas operand yang bukan dua bulat: operator milik pemakai dulu, lalu
     /// aturan bawaan (`+` dengan teks lewat hook tampilan dan menyambung di tempat bila milik tunggal).
     #[inline(always)]
@@ -150,6 +166,24 @@ impl Vm {
         // (yang cuma mengubah sisi bukan-teks), jadi langsung disambung.
         if let (OpCode::Add, VmValue::Str(_), VmValue::Str(_)) = (op, &a, &b) {
             return a.tambah_milik(&b).map_err(|e| VmError::at(e, sp));
+        }
+        // Vektor SIMD (P3b): aritmetika per lajur, satu definisi dengan interpreter (`simd::biner`).
+        if matches!(a, VmValue::Vektor(_)) || matches!(b, VmValue::Vektor(_)) {
+            if let Some(h) = crate::vm::value::simd_biner(op, &a, &b) { return h.map_err(|e| VmError::at(e, sp)); }
+        }
+        // `f128` (P4.4): satu aturan dengan interpreter (`Interpreter::f128_biner`).
+        if matches!(a, VmValue::F128(_)) || matches!(b, VmValue::F128(_)) {
+            if let Some(h) = self.f128_biner(&bop, &a, &b) { return h.map_err(|e| VmError::at(e, sp)); }
+        }
+        // Aturan A pecahan (P1.0), padanan `op_bin_inner`: `f32` berpasangan bilangan dihitung lewat `float` tepat.
+        if matches!(a, VmValue::F32(_)) || matches!(b, VmValue::F32(_)) {
+            if let Some((x, y, sempit)) = crate::vm::value::lebarkan_f32(&a, &b) {
+                let aritmetika = matches!(op, OpCode::Add | OpCode::Sub | OpCode::Mul | OpCode::Div | OpCode::Mod | OpCode::Pow);
+                return Ok(match self.op_biner(op, x, y, sp)? {
+                    VmValue::Float(r) if aritmetika && sempit => VmValue::F32(r as f32),
+                    lain => lain,
+                });
+            }
         }
         match self.operator_biner_pengguna(&bop, &a, &b) {
             Err(e) => return Err(if e.span.is_none() { VmError::at(e.msg, sp) } else { e }),

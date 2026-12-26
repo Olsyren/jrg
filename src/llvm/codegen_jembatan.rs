@@ -20,6 +20,8 @@ pub const TANDA_TUPLE: &str = "\u{1}tuple";
 pub const TANDA_ENUM: &str = "\u{1}enum";
 pub const TANDA_VARIAN: &str = "\u{1}varian";
 pub const TANDA_ISI: &str = "\u{1}isi";
+/// Penanda vektor SIMD: nama jenisnya (`f32x4`), lajurnya berkunci `0`, `1`, ….
+pub const TANDA_VEKTOR: &str = "\u{1}vektor";
 
 /// Wadah yang isinya bisa berupa nilai buram (struct/tuple milik program) saat jalan.
 /// Wadah yang isinya PASTI buram (struct/enum/tuple milik program), bukan sekadar `any` yang mungkin memuatnya.
@@ -42,7 +44,7 @@ pub(crate) fn mengandung_buram(t: &JrgType) -> bool {
 /// Namespace yang dilayani jembatan. `fs` di sini cuma mengisi celah: penurun aslinya (lewat C)
 /// dicoba lebih dulu. `jawa::`/`jawir::` TIDAK: registry-nya milik runtime biner ini, bukan `jrgc`.
 const NS_JEMBATAN: &[&str] = &["dok", "crypto", "re", "regex", "http", "ptr", "proses", "term", "wokwok", "suara",
-    "fs", "py", "js", "php", "lua", "zip", "xml", "jwt", "gzip", "tar", "url", "toml", "semver"];
+    "fs", "py", "js", "php", "lua", "zip", "xml", "jwt", "gzip", "tar", "url", "toml", "semver", "jvm", "kotlin", "dotnet", "wasm"];
 
 /// Apakah builtin namespace `ns` dilayani jembatan (hasilnya nilai bertag)?
 pub(crate) fn ns_jembatan(ns: &str) -> bool { NS_JEMBATAN.contains(&ns) }
@@ -97,11 +99,7 @@ impl Codegen {
         // Yang dilayani jembatan mini runtime (`runtime/src/mini.rs`) cuma butuh pustaka jembatan sebagai cadangan, jadi
         // kernel `--bebas` menerimanya; hasil berbentuk struct (`stat_linreg`) selalu diserahkan ke jembatan. `::field`
         // atas dict berkunci itu juga dijawabnya; yang lain (titipan, tuple, kunci hilang) gagal keras saat jalan di kernel.
-        let mini = (crate::numerik_inti::NAMA.contains(&nama) && nama != "dok::stat_linreg")
-            || crate::teks_inti::NAMA.contains(&nama) || crate::semver_inti::NAMA.contains(&nama)
-            || crate::gzip_inti::NAMA.contains(&nama) || crate::xml_inti::NAMA.contains(&nama)
-            || crate::url_inti::NAMA.contains(&nama)
-            || crate::toml_inti::NAMA.contains(&nama) || crate::form_inti::NAMA.contains(&nama) || nama == "dok::json_decode" || nama == "::field";
+        let mini = crate::inti_mini::dilayani(nama);
         if self.jembatan_cadangan || mini { super::JEMBATAN_CADANGAN.store(true, std::sync::atomic::Ordering::Relaxed); }
         else { super::PAKAI_JEMBATAN.store(true, std::sync::atomic::Ordering::Relaxed); }
         if std::env::var_os("JRGC_LOG_JEMBATAN").is_some() { eprintln!("[jembatan] {}", nama); }
@@ -139,7 +137,8 @@ impl Codegen {
             let v = super::codegen_any::samakan_dict(&v);
             // Nilai fungsi: menyeberang sebagai kotak fungsi (handler `dok::serve` dititipkan jembatan ke thread biner).
             if matches!(v.ty, JrgType::Fn(..)) {
-                let k = self.kotak_fungsi_jembatan(&v);
+                let bersih = self.fungsi_jembatan_bersih(a);
+                let k = self.kotak_fungsi_jembatan(&v, bersih);
                 let p = self.fresh("jba.");
                 self.emit(format!("{} = getelementptr %JrgAny, ptr {}, i64 {}", p, larik, i + geser));
                 self.emit(format!("store %JrgAny {}, ptr {}", k.text, p));
@@ -154,8 +153,8 @@ impl Codegen {
             };
             // Isi buram di dalam wadah diterjemahkan jembatan lewat kait `jrg_buram_jembatan_isi`.
             if mengandung_buram(&v.ty) { self.pakai_jemb_buram = true; self.pakai_buram = true; }
-            // Struct, tuple dan enum milik program menyeberang sebagai dict bertanda (`jemb.buram.N`).
-            let terjemah = matches!(v.ty, JrgType::Struct(_) | JrgType::Enum(_) | JrgType::Tuple(_));
+            // Struct, tuple, enum milik program dan vektor SIMD menyeberang sebagai dict bertanda (`jemb.buram.N`).
+            let terjemah = matches!(v.ty, JrgType::Struct(_) | JrgType::Enum(_) | JrgType::Tuple(_) | JrgType::Vektor(_));
             let buram = super::codegen_any::tag_untuk(&v.ty) == Some(super::codegen_any::TAG_BURAM) && !terjemah;
             let ada_kotak = v.ty == JrgType::Any || terjemah;
             let k = if buram { Err(String::new()) } else { self.kotak_any(&v, span) };
@@ -217,7 +216,7 @@ impl Codegen {
         let tujuan = match bentuk.as_str() {
             "bool" => JrgType::Bool,
             "int" => JrgType::int_bawaan(),
-            "float" => JrgType::F64,
+            "float" => JrgType::pecahan_bawaan(),
             "string" => JrgType::Str,
             "array" => JrgType::Slice(Box::new(JrgType::Any)),
             "dict" => JrgType::Dict(Box::new(JrgType::Any)),
@@ -251,8 +250,9 @@ impl Codegen {
         self.buka_terperiksa(&v, &tujuan).ok_or_else(|| "hasil jembatan tidak bisa dibuka".to_string())
     }
 
-    /// Kotak fungsi untuk jembatan (tag 11): penunjuk ke `{ %JrgFn, adaptor }`; adaptornya satu per tipe.
-    fn kotak_fungsi_jembatan(&mut self, f: &Val) -> Val {
+    /// Kotak fungsi untuk jembatan (tag 11): penunjuk ke `{ %JrgFn, adaptor, bersih }`; adaptornya satu per tipe.
+    /// `bersih`: Juru Kunci membuktikan panggilannya boleh dijalankan di wilayah yang dikosongkan sesudahnya.
+    fn kotak_fungsi_jembatan(&mut self, f: &Val, bersih: i64) -> Val {
         let kunci = format!("jembatan:{:?}", f.ty);
         let nama = match self.adaptor_ada.get(&kunci) {
             Some(n) => n.clone(),
@@ -265,11 +265,14 @@ impl Codegen {
         };
         self.ensure_extern("declare ptr @jrg_alloc(i64, i64)", "jrg_alloc");
         let kotak = self.fresh("jbf.");
-        self.emit(format!("{} = call ptr @jrg_alloc(i64 24, i64 8)", kotak));
+        self.emit(format!("{} = call ptr @jrg_alloc(i64 32, i64 8)", kotak));
         self.emit(format!("store %JrgFn {}, ptr {}", f.text, kotak));
         let pa = self.fresh("jbf.");
         self.emit(format!("{} = getelementptr i8, ptr {}, i64 16", pa, kotak));
         self.emit(format!("store ptr @{}, ptr {}", super::mangle::llvm_quoted_ident(&nama), pa));
+        let pb = self.fresh("jbf.");
+        self.emit(format!("{} = getelementptr i8, ptr {}, i64 24", pb, kotak));
+        self.emit(format!("store i64 {}, ptr {}", bersih, pb));
         let pi = self.fresh("jbf.");
         self.emit(format!("{} = ptrtoint ptr {} to i64", pi, kotak));
         let (a, b) = (self.fresh("jbf."), self.fresh("jbf."));
@@ -373,6 +376,14 @@ impl Codegen {
         let Some(layout) = self.types.structs.get(nama) else { return e.clone() };
         let teks = |t: &str| Expr::Literal(LitKind::Str(t.to_string()), span);
         let pasang = |k: Expr, v: Expr| Expr::Array { elems: vec![k, v], span };
+        // Struct hasil `json::merge`: penanda nama struct asalnya, lalu seluruh isi dict-nya (field tambahan ikut).
+        if let Some(p) = self.asal_lebih(ty) {
+            let tanda = Expr::Call { func: Box::new(Expr::PathExpr { segments: vec![String::new(), "dict".into(), "from_pairs".into()], span }),
+                args: vec![Expr::Array { elems: vec![pasang(teks(TANDA_STRUCT), teks(&crate::ruang_tipe::bersih(super::generik::dasar(&p))))], span }], span };
+            let isi = Expr::Field { obj: Box::new(e.clone()), field: super::codegen_gabung::ISI_LEBIH.into(), span };
+            return Expr::Call { func: Box::new(Expr::PathExpr { segments: vec![String::new(), "dict".into(), "merge".into()], span }),
+                args: vec![tanda, isi], span };
+        }
         let mut isi = vec![pasang(teks(TANDA_STRUCT), teks(&crate::ruang_tipe::bersih(super::generik::dasar(nama))))];
         // `field:Pemilik` — pemiliknya struct yang mendeklarasikannya (bisa leluhur), untuk kalimat jembatan mini.
         let privat: Vec<String> = layout.fields.iter().filter_map(|(f, _)|
@@ -439,10 +450,20 @@ impl Codegen {
             self.tandai_dict(&d, nol)?
         } else if let JrgType::Enum(en) = &t {
             self.enum_ke_jembatan(en, &t, nol)?
+        } else if let JrgType::Vektor(n) = &t {
+            // Vektor SIMD: dict bertanda (nama jenis + lajur `0`..), dibangun ulang jadi vektor di jembatan.
+            let teks = |s: &str| Expr::Literal(LitKind::Str(s.to_string()), nol);
+            let pasang = |k: Expr, v: Expr| Expr::Array { elems: vec![k, v], span: nol };
+            let mut isi = vec![pasang(teks(TANDA_VEKTOR), teks(n))];
+            for (i, x) in self.lajur_sebagai_expr(&t, n, nol).into_iter().enumerate() { isi.push(pasang(teks(&i.to_string()), x)); }
+            let ex = Expr::Call { func: Box::new(Expr::PathExpr { segments: vec![String::new(), "dict".into(), "from_pairs".into()], span: nol }),
+                                  args: vec![Expr::Array { elems: isi, span: nol }], span: nol };
+            let d = self.codegen_expr(&ex, None)?;
+            self.tandai_dict(&d, nol)?
         } else if matches!(t, JrgType::Fn(..)) {
             // Fungsi di dalam nilai bertag (`let g = dok::num_solve; g(|x| ..)`): kotak fungsi seperti argumen langsung.
             let f = self.load_place("%p", &t);
-            self.kotak_fungsi_jembatan(&f)
+            self.kotak_fungsi_jembatan(&f, 0)
         } else {
             // Selain struct: kotaknya dikembalikan apa adanya, jembatan yang menolaknya.
             let kata = super::codegen_any::TAG_BURAM | ((no as i32 + 1) << 8);
@@ -565,6 +586,7 @@ impl Codegen {
                 let field = |f: String| Expr::Field { obj: Box::new(e.clone()), field: f, span: nol };
                 let ex = match &t {
                     JrgType::Tuple(ts) => Some(Expr::Array { elems: (0..ts.len()).map(|i| field(i.to_string())).collect(), span: nol }),
+                    _ if self.asal_lebih(&t).is_some() => Some(field(super::codegen_gabung::ISI_LEBIH.into())),
                     _ => {
                         let nama = if let JrgType::Struct(n) = &t { n.clone() } else { String::new() };
                         let fs: Vec<String> = self.types.structs.get(&nama).map(|l| l.fields.iter().map(|(f, _)| f.clone()).collect()).unwrap_or_default();
@@ -577,11 +599,31 @@ impl Codegen {
                 }
             }
             JrgType::Enum(en) => self.enum_ke_json(en, &t, nol)?,
+            // Vektor SIMD: larik lajurnya, seperti `json.rs` acuan.
+            JrgType::Vektor(n) => {
+                let lajur = self.lajur_sebagai_expr(&t, n, nol);
+                let d = self.codegen_expr(&Expr::Array { elems: lajur, span: nol }, None)?;
+                self.kotak_any(&d, nol)?
+            }
+            // Bulat lebar: kotak bulat bertanda lebar (bit 8), dua kata — dibaca penyandi runtime sebagai 128 bit.
+            JrgType::I128 => {
+                let (v, lo, sh, hi) = (self.fresh("jl."), self.fresh("jl."), self.fresh("jl."), self.fresh("jl."));
+                self.emit(format!("{} = load i128, ptr %p", v));
+                self.emit(format!("{} = trunc i128 {} to i64", lo, v));
+                self.emit(format!("{} = lshr i128 {}, 64", sh, v));
+                self.emit(format!("{} = trunc i128 {} to i64", hi, sh));
+                let (a, b, c) = (self.fresh("jl."), self.fresh("jl."), self.fresh("jl."));
+                self.emit(format!("{} = insertvalue %JrgAny zeroinitializer, i32 {}, 0", a, super::codegen_any::TAG_INT | 1 << 8));
+                self.emit(format!("{} = insertvalue %JrgAny {}, i64 {}, 1, 0", b, a, lo));
+                self.emit(format!("{} = insertvalue %JrgAny {}, i64 {}, 1, 1", c, b, hi));
+                Val { text: c, ty: JrgType::Any }
+            }
             lain => {
                 let (apa, jalan) = match lain {
                     JrgType::Fn(..) => ("fungsi".to_string(), crate::json_inti::JALAN_FUNGSI),
                     JrgType::Chan(_) => ("channel".to_string(), crate::json_inti::JALAN_CHANNEL),
                     JrgType::Sinkron(m) => ((if *m { "mutex" } else { "atomic" }).to_string(), crate::json_inti::JALAN_PEGANGAN),
+                    JrgType::Alamat => ("ptr".to_string(), crate::stdlib::json::JALAN_PTR),
                     JrgType::Masa(_, tugas) => ((if *tugas { "Task" } else { "Future" }).to_string(),
                         "kirim hasilnya (`future::await`, `task::join`), bukan tugasnya"),
                     lain => (lain.display_name(), "kirim datanya, bukan handle-nya"),
@@ -700,8 +742,45 @@ impl Codegen {
         let ty = v.ty.clone();
         let pv = self.spill_to_place(&v);
         let c = self.lokal_sementara(pv, ty, span);
+        self.tulis_antara = true;
         let (ptr, _) = self.get_place(obj)?;
         let o = self.load_place(&ptr, &JrgType::Any);
+        // Struct milik program di dalam kotak: ditulis di tempat menurut kata tagnya, tetap struct yang sama — lewat
+        // jembatan ia pulang sebagai titipan `jrgc`, dan membukanya lagi ke struct itu gagal (editor `perintah`).
+        // Cuma struct yang field-nya bisa menerima nilai ini tanpa ganti jenis; yang lain tetap lewat jembatan.
+        let cocok = |f: &JrgType, v: &JrgType| {
+            let f = f.tanpa_kotak();
+            f == *v || f == JrgType::Any || *v == JrgType::Any || matches!((&f, v),
+                (JrgType::Slice(a), JrgType::Array(b, _) | JrgType::Slice(b)) if **a == super::codegen_any::luruh(b) || **a == JrgType::Any)
+        };
+        let mut calon: Vec<String> = self.types.structs.iter()
+            .filter(|(_, l)| l.field_index(field).is_some_and(|i| cocok(&l.fields[i].1, &v.ty)))
+            .map(|(n, _)| n.clone()).collect();
+        calon.sort();
+        let usai = self.fresh_label("tft.usai.");
+        if !calon.is_empty() {
+            let (slot, kp) = (self.alloca_typed("tft.", &JrgType::Any), self.fresh("tft.k."));
+            self.emit(format!("store %JrgAny {}, ptr {}", o.text, slot));
+            self.emit(format!("{} = load i32, ptr {}", kp, slot));
+            for n in calon {
+                let st = JrgType::Struct(n);
+                let kata = self.kata_buram(&st);
+                let (ya, lain, c2) = (self.fresh_label("tft.ya."), self.fresh_label("tft.lain."), self.fresh("tft.c."));
+                self.emit(format!("{} = icmp eq i32 {}, {}", c2, kp, kata));
+                self.terminate(format!("br i1 {}, label %{}, label %{}", c2, ya, lain));
+                self.start_block(ya);
+                let s = self.buka_any(&o, &st, span)?;
+                let tempat = self.spill_to_place(&s);
+                let (fp, fty) = self.get_field_place(&tempat, &st, field, span)?;
+                let vv = self.coerce(&v, &fty);
+                self.simpan_slot(&fp, &fty, &vv);
+                let s2 = self.load_place(&tempat, &st);
+                let k = self.kotak_any(&s2, span)?;
+                self.emit(format!("store %JrgAny {}, ptr {}", k.text, ptr));
+                self.terminate(format!("br label %{}", usai));
+                self.start_block(lain);
+            }
+        }
         let po = self.spill_to_place(&o);
         let a = self.lokal_sementara(po, JrgType::Any, span);
         let t = self.intern_string(field);
@@ -710,6 +789,8 @@ impl Codegen {
         let baru = self.panggil_jembatan("::field_tulis", None, None, &[a, b, c], span)?;
         let baru = self.coerce(&baru, &JrgType::Any);
         self.emit(format!("store %JrgAny {}, ptr {}", baru.text, ptr));
+        self.terminate(format!("br label %{}", usai));
+        self.start_block(usai);
         Ok(())
     }
 
@@ -727,9 +808,9 @@ impl Codegen {
         let keluar = self.alloca_typed("jbi.", &JrgType::Any);
         let teks = self.intern_string("::field");
         let (np, nl) = self.split_str(&teks);
-        self.ensure_extern("declare i32 @jrg_jembatan(ptr, i64, ptr, i64, ptr)", "jrg_jembatan");
+        self.ensure_extern("declare i32 @jrg_jembatan_titipan(ptr, i64, ptr, i64, ptr)", "jrg_jembatan_titipan");
         let r = self.fresh("jbr.");
-        self.emit(format!("{} = call i32 @jrg_jembatan(ptr {}, i64 {}, ptr {}, i64 2, ptr {})", r, np, nl, larik, keluar));
+        self.emit(format!("{} = call i32 @jrg_jembatan_titipan(ptr {}, i64 {}, ptr {}, i64 2, ptr {})", r, np, nl, larik, keluar));
         Ok(self.load_place(&keluar, &JrgType::Any))
     }
 
@@ -741,11 +822,41 @@ impl Codegen {
         let keluar = self.alloca_typed("jbt.", &JrgType::Any);
         let teks = self.intern_string(apa);
         let (np, nl) = self.split_str(&teks);
-        self.ensure_extern("declare i32 @jrg_jembatan(ptr, i64, ptr, i64, ptr)", "jrg_jembatan");
+        self.ensure_extern("declare i32 @jrg_jembatan_titipan(ptr, i64, ptr, i64, ptr)", "jrg_jembatan_titipan");
         let r = self.fresh("jbr.");
-        self.emit(format!("{} = call i32 @jrg_jembatan(ptr {}, i64 {}, ptr {}, i64 1, ptr {})", r, np, nl, tempat, keluar));
+        self.emit(format!("{} = call i32 @jrg_jembatan_titipan(ptr {}, i64 {}, ptr {}, i64 1, ptr {})", r, np, nl, tempat, keluar));
         let mp = self.fresh("jbm.");
         self.emit(format!("{} = getelementptr %JrgAny, ptr {}, i32 0, i32 1", mp, keluar));
         self.load_place(&mp, &JrgType::Str)
+    }
+}
+
+impl Codegen {
+    /// Lajur vektor di `%p` sebagai ekspresi berkotak (`any`) satu per lajur, jadi larik hasilnya `array<any>`
+    /// yang selalu bisa dikotakkan — `f32` tetap bertag `f32`, bulat sempit jadi bulat (badan `jemb.buram`/`json.buram`).
+    fn lajur_sebagai_expr(&mut self, t: &JrgType, nama: &str, nol: Span) -> Vec<Expr> {
+        let v = self.load_place("%p", t);
+        let n = crate::simd::Jenis::dari_nama(nama).map_or(0, |j| j.n as usize);
+        let lt = super::types::vektor_lajur(nama);
+        let mut hasil = Vec::with_capacity(n);
+        for i in 0..n {
+            let e = self.fresh("vjl.");
+            self.emit(format!("{} = extractelement {} {}, i64 {}", e, t.llvm_ty(), v.text, i));
+            let x = match lt {
+                JrgType::Bool => { let b = self.fresh("vjb."); let el = crate::simd::Jenis::dari_nama(nama).map_or(8, |j| j.lebar);
+                    self.emit(format!("{} = icmp ne i{} {}, 0", b, el, e)); self.from_i1(&b) }
+                JrgType::I8 | JrgType::I16 | JrgType::I32 | JrgType::U8 | JrgType::U16 | JrgType::U32 => {
+                    let w = self.fresh("vjw.");
+                    let ext = if matches!(lt, JrgType::I8 | JrgType::I16 | JrgType::I32) { "sext" } else { "zext" };
+                    self.emit(format!("{} = {} {} {} to i64", w, ext, lt.llvm_ty(), e));
+                    Val { text: w, ty: JrgType::int_bawaan() }
+                }
+                _ => Val { text: e, ty: lt.clone() },
+            };
+            let k = match self.kotak_any(&x, nol) { Ok(k) => k, Err(_) => Val { text: "zeroinitializer".into(), ty: JrgType::Any } };
+            let tempat = self.spill_to_place(&k);
+            hasil.push(self.lokal_sementara(tempat, JrgType::Any, nol));
+        }
+        hasil
     }
 }

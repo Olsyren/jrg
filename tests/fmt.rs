@@ -589,6 +589,35 @@ mod dependensi {
              + &String::from_utf8_lossy(&o.stderr))
     }
 
+    /// `jrgm run`/`build`/`test --emit-llvm`: proyek berdependensi path jadi biner native `target/<nama>` dengan
+    /// keluaran yang sama dengan interpreter, argumen program ikut (#1370); `jrgm run a b` dulu memberi `env::args()` kosong.
+    #[test]
+    fn proyek_berdependensi_lewat_llvm_dan_argumen_program() {
+        if Command::new("clang").arg("--version").output().is_err() { eprintln!("lewati: clang tidak ada"); return; }
+        let d = ruang("llvm");
+        paket(&d.join("bantu"), "bantu", &[], &[("bantu.jrg", "package bantu\npub fn sapa(n) { return \"halo \" + n }\n")]);
+        paket(&d.join("app"), "app", &[("bantu", "../bantu")], &[
+            ("util.jrg", "package util\npub fn dua(x: int) -> int { return x * 2 }\n"),
+            ("main.jrg", "package main\nimport \"bantu\"\nimport \"util\"\npub fn main() {\n    wok(bantu::sapa(\"dunia\"), util::dua(21))\n    let a = env::args()\n    wok(len(a), a[1:])\n}\n"),
+        ]);
+        let app = d.join("app");
+        std::fs::create_dir_all(app.join("tests")).unwrap();
+        std::fs::write(app.join("tests/uji_util.jrg"),
+            "import \"util\"\nfn test_dua() { assert_eq(util::dua(2), 4) }\n").unwrap();
+        let harap = "halo dunia 42\n3 [x, y z]";
+        let (ok, teks) = jalankan(&["run", "x", "y z"], &app);
+        assert!(ok && teks.contains(harap), "`jrgm run x \"y z\"`:\n{}", teks);
+        let (ok, teks) = jalankan(&["run", "--emit-llvm", "x", "y z"], &app);
+        assert!(ok && teks.contains(harap), "`jrgm run --emit-llvm`:\n{}", teks);
+        let (ok, teks) = jalankan(&["build", "--emit-llvm"], &app);
+        assert!(ok, "`jrgm build --emit-llvm`:\n{}", teks);
+        let o = Command::new(app.join("target/app")).args(["x", "y z"]).output().unwrap();
+        let keluar = String::from_utf8_lossy(&o.stdout);
+        assert!(o.status.success() && keluar.contains("halo dunia 42"), "biner target/app:\n{}", keluar);
+        let (ok, teks) = jalankan(&["test", "--emit-llvm"], &app);
+        assert!(ok && teks.contains("(LLVM)"), "`jrgm test --emit-llvm`:\n{}", teks);
+    }
+
     /// Galat lex dan parse lewat `jrgm` dilaporkan seperti `jrgc` — kode, lokasi,
     /// cuplikan, caret. Dulu satu baris polos `berkas:parse: pesan`, tanpa caret.
     #[test]
@@ -2194,16 +2223,26 @@ mod sunting {
             .filter(|p| p.extension().is_some_and(|x| x == "jrg"))
             .collect();
         berkas.sort();
-        assert!(berkas.len() >= 23, "berkas uji std tinggal {}", berkas.len());
+        assert!(berkas.len() >= 37, "berkas uji std tinggal {}", berkas.len());
+        // LLVM acuan (2026-12-15): mesin yang tertinggal dari LLVM tercatat di `perkakas/belum_ikut_llvm.txt`.
+        let tertinggal = std::fs::read_to_string(std::path::Path::new(akar()).join("perkakas/belum_ikut_llvm.txt")).unwrap();
+        let tercatat = |modul: &str, mesin: &str| tertinggal.lines().filter(|b| !b.starts_with('#'))
+            .any(|b| { let mut k = b.split_whitespace(); k.next() == Some(modul) && k.next().is_some_and(|m| m.split(',').any(|x| x == mesin)) });
         let mut jumlah = 0usize;
         for f in &berkas {
+            let modul = f.file_stem().unwrap().to_string_lossy().trim_start_matches("uji_").to_string();
             for vm in [false, true] {
                 let mut c = Command::new(jrgc());
                 c.arg(f).arg("--uji").arg("--sopan");
                 if vm { c.arg("--vm"); }
                 let o = c.env("JRG_SOPAN", "1").stdin(Stdio::null()).output().unwrap();
                 let t = String::from_utf8_lossy(&o.stdout).to_string();
-                assert!(o.status.success() && t.contains(" 0 gagal"),
+                let lulus = o.status.success() && t.contains(" 0 gagal");
+                if tercatat(&modul, if vm { "vm" } else { "interp" }) {
+                    assert!(!lulus, "{} (vm={}) sudah lulus: hapus dari perkakas/belum_ikut_llvm.txt", f.display(), vm);
+                    continue;
+                }
+                assert!(lulus,
                     "{} (vm={}) gagal:\n{}{}", f.display(), vm, t, String::from_utf8_lossy(&o.stderr));
                 if !vm {
                     let n = t.lines().filter_map(|b| b.strip_prefix("--- "))
@@ -2212,7 +2251,7 @@ mod sunting {
                 }
             }
         }
-        assert!(jumlah >= 85, "tes modul std tinggal {} (sebelumnya 85)", jumlah);
+        assert!(jumlah >= 138, "tes modul std tinggal {} (sebelumnya 138)", jumlah);
     }
 
     /// Nama yang tidak dideklarasikan dilaporkan `--periksa` — semuanya, dengan barisnya, di
@@ -3022,6 +3061,23 @@ fn dependensi_git_tidak_bisa_disisipi() {
     let pusat3 = terbit("tarik", Some(&format!("[dependencies]\nrahasia2 = {{ git = \"{}\" }}", pusat)));
     let (ok, t) = jalan(&a, &["add", "tarik", "--git", &pusat3, "--version", "0.1.0"]);
     assert!(!ok && t.contains("repositori lokal"), "{}", t);
+    // AGI-20261203-17: `jrgm update` menelusuri graf lewat penjaga yang sama dengan `run`; dulu menelusuri sendiri.
+    let sebelum = std::fs::read_to_string(a.join("jrgm.toml")).unwrap();
+    let kunci_sebelum = std::fs::read_to_string(a.join("jrgm.lock")).ok();
+    for (dep, harus) in [
+        (format!("tarik = {{ git = \"{}\", version = \"0.1.0\" }}", pusat3), "repositori lokal"),
+        (format!("lompat = {{ git = \"{}\", version = \"0.1.0\" }}", pusat2), "di luar salinan"),
+        ("diri = { path = \".\" }".to_string(), "melingkar"),
+    ] {
+        std::fs::write(a.join("jrgm.toml"), m.replace("[dependencies]", &format!("[dependencies]\n{}", dep))).unwrap();
+        let (ok, t) = jalan(&a, &["update"]);
+        assert!(!ok && t.contains(harus), "update {}: {}", dep, t);
+    }
+    std::fs::write(a.join("jrgm.toml"), &sebelum).unwrap();
+    match kunci_sebelum {
+        Some(k) => std::fs::write(a.join("jrgm.lock"), k).unwrap(),
+        None => { let _ = std::fs::remove_file(a.join("jrgm.lock")); }
+    }
     let pusat4 = terbit("tautan", Some("[dependencies]\n"));
     let b = akar.join("tautan");
     #[cfg(unix)]
@@ -3068,6 +3124,12 @@ fn lint_melapor_galat_dan_peringatan() {
     assert!(t.contains("SQL ini disusun dari data") && t.contains("main.jrg:6:30"), "{}", t);
     assert!(t.contains("lewat shell `-c`") && t.contains("main.jrg:8:43"), "{}", t);
     assert_eq!(t.matches("SQL ini disusun").count() + t.matches("lewat shell").count(), 2, "bentuk aman ikut dituduh:\n{}", t);
+    // #1587: isi teks per indeks adalah rune, jadi `s[0] == "-"` selalu `false`. Larik teks, potongan, dan nama yang
+    // jenisnya tidak pasti tidak dituduh.
+    std::fs::write(p.join("src/main.jrg"), "package main\n\nfn cek(s: string, xs: []string, y) -> bool {\n    if xs[0] == \"-\" || y[0] == \"-\" || s[0:1] == \"-\" { return true }\n    return s[0] == \"-\"\n}\n\npub fn main() {\n    let t = \"-a\"\n    let k = {\"a\": \"x\"}\n    if \"b\" != t[len(t) - 1] || t[0] == '-' || k[\"a\"] == \"x\" { wok(cek(t, [t], t)) }\n}\n").unwrap();
+    let (_, t) = jalan(&p, &["lint"]);
+    assert!(t.contains("main.jrg:5:20") && t.contains("main.jrg:11:8") && t.contains("tulis `'-'`"), "{}", t);
+    assert_eq!(t.matches("selalu `false`").count() + t.matches("selalu `true`").count(), 2, "tuduhan palsu:\n{}", t);
     // Lokal yang tidak dibaca (Fase SUBSTR): tangkapan closure, `+=`, bayangan, dan `_x` bukan temuan.
     std::fs::write(p.join("src/main.jrg"), "package main\n\npub fn main() {\n    let a = 1\n    let f = || a + 1\n    var c = 0\n    c += 1\n    let s = 5\n    let s = s + 1\n    let _sengaja = 9\n    let hilang = 10\n    var tulis = [1]\n    tulis[0] = 2\n    let [u, w] = [1, 2]\n    wok(f(), s, u)\n}\n").unwrap();
     let (_, t) = jalan(&p, &["lint"]);
@@ -3111,5 +3173,28 @@ fn paket_python_tidak_jadi_opsi_pip() {
         let o = Command::new(&jrgc).arg(akar.join("a.jrg")).args(m).output().unwrap();
         assert_eq!(String::from_utf8_lossy(&o.stdout).trim(), "false true", "{:?}", m);
     }
+    let _ = std::fs::remove_dir_all(&akar);
+}
+
+/// AGI-20261203-18: penelusur berkas `jrgm` tidak turun ke tautan simbolik direktori — `src/loop -> ..` dulu
+/// membuat `lint`/`fmt` memproses berkas yang sama 41 kali dan `check` proyek C gagal di penaut.
+#[cfg(unix)]
+#[test]
+fn penelusur_jrgm_tidak_mengikuti_tautan_direktori() {
+    let akar = std::env::temp_dir().join(format!("jrg_tautan_dir_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&akar);
+    std::fs::create_dir_all(&akar).unwrap();
+    let jalan = |dir: &Path, args: &[&str]| {
+        let o = Command::new(jrgm()).args(args).current_dir(dir).env("JRG_SOPAN", "1").env("JRG_BAHASA", "id")
+            .output().unwrap();
+        (o.status.success(), String::from_utf8_lossy(&o.stdout).to_string() + &String::from_utf8_lossy(&o.stderr))
+    };
+    assert!(jalan(&akar, &["new", "putar"]).0);
+    let p = akar.join("putar");
+    let (lint, fmt) = (jalan(&p, &["lint"]), jalan(&p, &["fmt"]));
+    assert!(lint.0 && fmt.0 && lint.1.contains("lint:"), "{:?} {:?}", lint, fmt);
+    std::os::unix::fs::symlink("..", p.join("src/loop")).unwrap();
+    assert_eq!(jalan(&p, &["lint"]), lint, "lint mengikuti tautan direktori");
+    assert_eq!(jalan(&p, &["fmt"]), fmt, "fmt mengikuti tautan direktori");
     let _ = std::fs::remove_dir_all(&akar);
 }

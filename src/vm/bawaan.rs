@@ -19,6 +19,36 @@ fn teks_vm(v: Option<&VmValue>, f: &str) -> Result<String, String> {
     }
 }
 
+/// Nama kedua untuk builtin yang sama (satu alamat di VM); `--emit-llvm` membaca tabel yang sama.
+pub const ALIAS_TELANJANG: &[(&str, &str)] = &[
+    ("cetak", "wok"), ("cetak_", "wok_"),
+    ("cetak_galat", "eprint"), ("baca", "tok"),
+    ("teks", "sprint"),
+    ("fmt::wok", "wok"), ("fmt::wok_", "wok_"), ("fmt::tok", "tok"),
+    ("fmt::eprint", "eprint"), ("fmt::sprint", "sprint"),
+    ("abs", "math::abs"), ("sqrt", "math::sqrt"), ("floor", "math::floor"),
+    ("ceil", "math::ceil"), ("round", "math::round"),
+    ("sin", "math::sin"), ("cos", "math::cos"), ("tan", "math::tan"),
+    ("ln", "math::ln"), ("exp", "math::exp"), ("pow", "math::pow"),
+    ("clamp", "math::clamp"),
+    ("log10", "math::log10"), ("log2", "math::log2"),
+    ("parse_int", "str::to_int"), ("parse_float", "str::to_float"),
+    ("enumerate", "arr::enumerate"), ("zip", "arr::zip"),
+    ("jawa", "jawa::alloc"), ("jawir", "jawir::free"),
+    // Satu fungsi, dua nama — seperti di interpreter (satu jenis untuk keduanya).
+    ("std::exit", "exit"),
+    ("chan::make", "Chan::new"),
+    ("str::rjust", "str::pad_left"),
+    ("str::ljust", "str::pad_right"),
+    ("str::index_of", "str::find"),
+    ("dok::get", "dok::http_get"),
+    ("dok::post", "dok::http_post"),
+    ("dok::put", "dok::http_put"),
+    ("dok::delete", "dok::http_delete"),
+    ("ptr::deref", "ptr::get"),
+    ("crypto::hash", "crypto::sha256"),
+];
+
 /// Isi tabel bawaan: fungsi native, atau angka tetap (`math::PI`).
 #[derive(Clone, Copy)]
 pub(crate) enum Bawaan {
@@ -117,11 +147,11 @@ impl Vm {
 
         // I/O
         self.def("wok",    |a| { let mut s = gabung_tampil(a); s.push('\n'); crate::host::tulis(&s); Ok(VmValue::Unit) });
-        self.def("wok_",   |a| { crate::host::tulis(&gabung_tampil(a)); crate::host::siram(); Ok(VmValue::Unit) });
+        self.def("wok_",   |a| { crate::host::tulis(&gabung_tampil(a)); crate::host::siram_cetak(); Ok(VmValue::Unit) });
         self.def("tok",    |a| {
             if !a.is_empty() {
                 crate::host::tulis(&gabung_tampil(a));
-                crate::host::siram();
+                crate::host::siram_cetak();
             }
             let mut sp = String::new();
             match crate::host::baca_baris(&mut sp) {
@@ -296,11 +326,44 @@ impl Vm {
             match a.get(0) {
                 Some(Int(n))   => Ok(Float(*n as f64)),
                 Some(Float(f)) => Ok(Float(*f)),
+                Some(F32(f))   => Ok(Float(*f as f64)),
+                Some(F128(x))  => Ok(Float(crate::f128::ke_f64(*x))),
                 Some(Bool(b))  => Ok(Float(*b as u8 as f64)),
                 Some(Str(s))   => Ok(Float(k::teks_ke_float(s)?)),
                 Some(Nil)      => Err(k::pesan_nil_jadi("float")),
                 Some(lain)     => Err(k::pesan_tak_bisa_jadi(&lain.type_name_penuh(), "float")),
                 None           => Err(crate::interpreter::pesan_butuh_nilai("float()")),
+            }
+        });
+        // `x as f32` di bawah `JRG_F32=1` (N6, P1.0) — padanan `eval_cast` interpreter, kalimat yang sama.
+        self.def("__jadi_f32", |a| {
+            use crate::interpreter::konversi as k;
+            match a.get(0) {
+                Some(F32(f))   => Ok(F32(*f)),
+                Some(F128(x))  => Ok(F32(crate::f128::ke_f32(*x))),
+                Some(Float(f)) => Ok(F32(*f as f32)),
+                Some(Int(n))   => Ok(F32(k::bulat_ke_f32(*n))),
+                Some(Bool(b))  => Ok(F32(*b as u8 as f32)),
+                Some(Str(s))   => Ok(F32(k::teks_ke_f32(s)?)),
+                Some(Nil)      => Err(k::pesan_nil_jadi("f32")),
+                Some(lain)     => Err(k::pesan_tak_bisa_jadi(&lain.type_name_penuh(), "f32")),
+                None           => Err(crate::interpreter::pesan_butuh_nilai("f32()")),
+            }
+        });
+        // `x as f128` (P4.4) — padanan `Interpreter::cast_f128`, kalimat yang sama.
+        self.def("__jadi_f128", |a| {
+            use crate::interpreter::konversi as k;
+            use crate::f128::{naik, Angka};
+            match a.get(0) {
+                Some(F128(x))  => Ok(F128(*x)),
+                Some(Float(f)) => Ok(F128(naik(Angka::Pecahan(*f)))),
+                Some(F32(f))   => Ok(F128(naik(Angka::F32(*f)))),
+                Some(Int(n))   => Ok(F128(naik(Angka::Bulat(*n)))),
+                Some(Bool(b))  => Ok(F128(naik(Angka::Bulat(*b as i128)))),
+                Some(Str(_))   => Err(k::pesan_f128_belum("teks `as f128`")),
+                Some(Nil)      => Err(k::pesan_nil_jadi("f128")),
+                Some(lain)     => Err(k::pesan_tak_bisa_jadi(&lain.type_name_penuh(), "f128")),
+                None           => Err(crate::interpreter::pesan_butuh_nilai("f128()")),
             }
         });
         // Tanpa argumen DITOLAK, seperti `int()` — dulu `""` di sini, "nil" di acuan.
@@ -702,11 +765,12 @@ impl Vm {
                 // `+` antara angka dan string MENYAMBUNG, jadi tanpa
                 // penjagaan ini `arr::sum` menjawab teks. Lihat
                 // `pesan_elemen_bukan_angka`.
-                if let Some(x) = v.iter().find(|x| !matches!(x, Int(_) | Float(_))) {
+                if let Some(x) = v.iter().find(|x| !matches!(x, Int(_) | Float(_) | F32(_) | F128(_))) {
                     return Err(crate::interpreter::pesan_elemen_bukan_angka(
                         "arr::sum", &x.type_name_penuh()));
                 }
-                v.iter().try_fold(Int(0), |acc, x| acc.add(x))
+                v.iter().try_fold(Int(0), |acc, x|
+                    crate::vm::value::pecahan_aritmetika(false, &acc, x).unwrap_or_else(|| acc.add(x)))
             }
             _ => Err(bukan_array("arr::sum", a)),
         });
@@ -719,6 +783,7 @@ impl Vm {
             (Some(Array(left)), Some(Array(right))) => {
                 let left = left.lock().unwrap().clone();
                 let right = right.lock().unwrap().clone();
+                if let Some(r) = crate::vm::value::himpunan_vm(left.iter().chain(right.iter()), None) { return Ok(r); }
                 let mut out = Vec::new();
                 for item in left.into_iter().chain(right) {
                     if !crate::vm::value::ada_vm_eq(out.iter(), &item)? {
@@ -739,6 +804,7 @@ impl Vm {
             (Some(Array(left)), Some(Array(right))) => {
                 let left = left.lock().unwrap().clone();
                 let right = right.lock().unwrap().clone();
+                if let Some(r) = crate::vm::value::himpunan_vm(left.iter(), Some((&right, true))) { return Ok(r); }
                 let mut out = Vec::new();
                 for item in left {
                     if crate::vm::value::ada_vm_eq(right.iter(), &item)?
@@ -761,6 +827,7 @@ impl Vm {
             (Some(Array(left)), Some(Array(right))) => {
                 let left = left.lock().unwrap().clone();
                 let right = right.lock().unwrap().clone();
+                if let Some(r) = crate::vm::value::himpunan_vm(left.iter(), Some((&right, false))) { return Ok(r); }
                 let mut out = Vec::new();
                 for item in left {
                     if !crate::vm::value::ada_vm_eq(right.iter(), &item)?
@@ -791,7 +858,8 @@ impl Vm {
                 // Elemen bukan-angka dipetakan jadi `0.0` di bawah,
                 // jadi `arr::mean([1, "x"])` menjawab sebuah ANGKA yang
                 // dihitung dari data yang tidak bisa dibaca.
-                if let Some(x) = v.iter().find(|x| !matches!(x, Int(_) | Float(_))) {
+                if let Some(x) = v.iter().find(|x| !matches!(x, Int(_) | Float(_) | F32(_))) {
+                    if matches!(x, F128(_)) { return Err(crate::interpreter::konversi::pesan_f128_belum("arr::mean")); }
                     return Err(crate::interpreter::pesan_elemen_bukan_angka(
                         "arr::mean", &x.type_name_penuh()));
                 }
@@ -799,7 +867,7 @@ impl Vm {
                     return Err(crate::interpreter::pesan_koleksi_kosong(
                         "arr::mean", "rata-rata"));
                 }
-                let sum: f64 = v.iter().map(|x| match x { Int(n) => *n as f64, Float(f) => *f, _ => 0.0 }).sum();
+                let sum: f64 = v.iter().map(|x| match x { Int(n) => *n as f64, Float(f) => *f, F32(f) => *f as f64, _ => 0.0 }).sum();
                 Ok(Float(sum / v.len() as f64))
             },
             _ => Err(bukan_array("arr::mean", a)),
@@ -810,7 +878,8 @@ impl Vm {
                 // Elemen bukan-angka dipetakan jadi `0.0` di bawah,
                 // jadi `arr::std_dev([1, "x"])` menjawab sebuah ANGKA yang
                 // dihitung dari data yang tidak bisa dibaca.
-                if let Some(x) = v.iter().find(|x| !matches!(x, Int(_) | Float(_))) {
+                if let Some(x) = v.iter().find(|x| !matches!(x, Int(_) | Float(_) | F32(_))) {
+                    if matches!(x, F128(_)) { return Err(crate::interpreter::konversi::pesan_f128_belum("arr::std_dev")); }
                     return Err(crate::interpreter::pesan_elemen_bukan_angka(
                         "arr::std_dev", &x.type_name_penuh()));
                 }
@@ -818,7 +887,7 @@ impl Vm {
                     return Err(crate::interpreter::pesan_koleksi_kosong(
                         "arr::std_dev", "simpangan baku"));
                 }
-                let vals: Vec<f64> = v.iter().map(|x| match x { Int(n) => *n as f64, Float(f) => *f, _ => 0.0 }).collect();
+                let vals: Vec<f64> = v.iter().map(|x| match x { Int(n) => *n as f64, Float(f) => *f, F32(f) => *f as f64, _ => 0.0 }).collect();
                 let mean = vals.iter().sum::<f64>() / vals.len() as f64;
                 let var = vals.iter().map(|x| (x - mean).powi(2)).sum::<f64>() / vals.len() as f64;
                 Ok(Float(var.sqrt()))
@@ -850,34 +919,7 @@ impl Vm {
         for (n, f) in super::ffi_asing::daftar() { self.def(&n, f); }
 
         // ── Alias nama telanjang ──────────────────────────────────────────
-        for (telanjang, penuh) in [
-            ("cetak", "wok"), ("cetak_", "wok_"),
-            ("cetak_galat", "eprint"), ("baca", "tok"),
-            ("teks", "sprint"),
-            ("fmt::wok", "wok"), ("fmt::wok_", "wok_"), ("fmt::tok", "tok"),
-            ("fmt::eprint", "eprint"), ("fmt::sprint", "sprint"),
-            ("abs", "math::abs"), ("sqrt", "math::sqrt"), ("floor", "math::floor"),
-            ("ceil", "math::ceil"), ("round", "math::round"),
-            ("sin", "math::sin"), ("cos", "math::cos"), ("tan", "math::tan"),
-            ("ln", "math::ln"), ("exp", "math::exp"), ("pow", "math::pow"),
-            ("clamp", "math::clamp"),
-            ("log10", "math::log10"), ("log2", "math::log2"),
-            ("parse_int", "str::to_int"), ("parse_float", "str::to_float"),
-            ("enumerate", "arr::enumerate"), ("zip", "arr::zip"),
-            ("jawa", "jawa::alloc"), ("jawir", "jawir::free"),
-            // Satu fungsi, dua nama — seperti di interpreter (satu jenis untuk keduanya).
-            ("std::exit", "exit"),
-            ("chan::make", "Chan::new"),
-            ("str::rjust", "str::pad_left"),
-            ("str::ljust", "str::pad_right"),
-            ("str::index_of", "str::find"),
-            ("dok::get", "dok::http_get"),
-            ("dok::post", "dok::http_post"),
-            ("dok::put", "dok::http_put"),
-            ("dok::delete", "dok::http_delete"),
-            ("ptr::deref", "ptr::get"),
-            ("crypto::hash", "crypto::sha256"),
-        ].into_iter().chain(super::hof::ALIAS_HOF.iter().copied()) {
+        for (telanjang, penuh) in ALIAS_TELANJANG.iter().copied().chain(super::hof::ALIAS_HOF.iter().copied()) {
             if let Some(v) = self.globals.get(penuh).cloned() {
                 self.globals.insert(telanjang.to_string(), v);
             }

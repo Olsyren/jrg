@@ -188,7 +188,7 @@ fn ensure_wasm_rt(verbose: bool) -> Result<PathBuf, String> {
         for e in isi.flatten() {
             let p = e.path();
             if p.is_dir() { terbaru(&p, kini); continue; }
-            if p.extension().is_some_and(|x| x == "rs") {
+            if p.extension().is_some_and(|x| x == "rs" || x == "c") {
                 if let Ok(t) = e.metadata().and_then(|m| m.modified()) { if t > *kini { *kini = t; } }
             }
         }
@@ -198,9 +198,11 @@ fn ensure_wasm_rt(verbose: bool) -> Result<PathBuf, String> {
         Err(_) => true,
         Ok(t) => {
             let mut kini = std::time::SystemTime::UNIX_EPOCH;
-            for d in [akar.join("src"), induk.join("runtime").join("src"), induk.join("jembatan").join("src"), induk.join("src")] {
+            for d in [akar.join("src"), induk.join("runtime").join("src"), induk.join("jembatan").join("src"), induk.join("src"),
+                      induk.join("inti").join("src")] {
                 terbaru(&d, &mut kini);
             }
+            if let Ok(b) = std::fs::metadata(induk.join("build.rs")).and_then(|m| m.modified()) { if b > kini { kini = b; } }
             kini > t
         }
     };
@@ -208,7 +210,7 @@ fn ensure_wasm_rt(verbose: bool) -> Result<PathBuf, String> {
         if verbose { eprintln!("[jrgc] membangun pustaka wasm runtime + jembatan — beberapa menit, di-cache setelahnya..."); }
         let mut cmd = Command::new("cargo");
         cmd.args(["build", "--release", "-j", "1", "--target", SASARAN]).current_dir(&akar);
-        let out = crate::putar::jalankan(&mut cmd, "membangun pustaka wasm runtime + jembatan (sekali, di-cache)")
+        let out = crate::putar::jalankan(&mut cmd, crate::terjemah::pilih("membangun pustaka wasm runtime + jembatan (sekali, di-cache)", "building the wasm runtime + bridge (once, cached)"))
             .map_err(|e| format!("gagal menjalankan `cargo build` untuk pustaka wasm: {}", e))?;
         if !out.status.success() {
             return Err(format!("gagal membangun pustaka wasm runtime + jembatan:\n{}", String::from_utf8_lossy(&out.stderr)));
@@ -220,16 +222,17 @@ fn ensure_wasm_rt(verbose: bool) -> Result<PathBuf, String> {
 }
 
 /// `main` JRG di IR berbentuk `i32 main()`. wasi-libc memanggil `__main_void`, yang di sini milik `korutin_wasm.c`:
-/// dasar Asyncify yang menjalankan `main` program sebagai korutin.
+/// dasar Asyncify yang menjalankan `main` program sebagai korutin. Semua kemunculannya: program boleh memanggil `main()`.
 fn ganti_main(ir: &str) -> String {
-    ir.replacen("@\"main\"()", "@\"jrg_main_program\"()", 1)
+    ir.replace("@\"main\"()", "@\"jrg_main_program\"()")
 }
 
 /// Menyusun IR (`CodegenOptions::ptr32`) jadi `keluar` (.wasm) dan pemuatnya `keluar.mjs`.
 pub fn kompilasi(ir: &str, keluar: &Path, verbose: bool) -> Result<PathBuf, String> {
     let alat = cari_alat()?;
     // Program yang memanggil builtin lewat jembatan memakai pustaka gabungan runtime + jembatan (`wasm-rt/`).
-    let jembatan = ir.contains("@jrg_jembatan(") || ir.contains("@jrg_jembatan_lepas(");
+    // Pintu titipan (`@jrg_jembatan_titipan`) ikut: di wasm titipan juga lahir dari kanvas tanpa panggilan jembatan biasa.
+    let jembatan = ir.contains("@jrg_jembatan(") || ir.contains("@jrg_jembatan_lepas(") || ir.contains("@jrg_jembatan_titipan(");
     let runtime = if jembatan { ensure_wasm_rt(verbose) } else { crate::llvm::ensure_runtime(verbose, Some(SASARAN)) }
         .map_err(|e| format!("{e}\n  bantuan: runtime wasm butuh target Rust `{SASARAN}` (`rustup target add {SASARAN}`)"))?;
     let dir = crate::host::dir_sementara("jrgc-wasm")
@@ -246,7 +249,8 @@ pub fn kompilasi(ir: &str, keluar: &Path, verbose: bool) -> Result<PathBuf, Stri
     // Primitif runtime yang sama dengan `--emit-llvm` (satu definisi); korutin diganti versi WASM.
     let c = dir.join("pengantar.c");
     std::fs::write(&c, concat!(include_str!("../llvm/primitif.c"), "\n", include_str!("../llvm/lebar_tabel.h"), include_str!("../llvm/lebar.c"), "\n", include_str!("../llvm/jaga_stack.c"), "\n",
-        include_str!("../llvm/korutin.c"), "\n", include_str!("../llvm/korutin_wasm.c")))
+        include_str!("../llvm/korutin.c"), "\n", include_str!("../llvm/korutin_wasm.c"), "\n", include_str!("../llvm/ryu.c"), "\n",
+        include_str!("../llvm/pecahan.c"), "\n", include_str!("../llvm/pecahan128.c")))
         .map_err(|e| format!("gagal menulis {}: {}", c.display(), crate::host::galat_io(&e)))?;
     let c_o = dir.join("pengantar.o");
     susun(&c, &c_o)?;
@@ -255,7 +259,9 @@ pub fn kompilasi(ir: &str, keluar: &Path, verbose: bool) -> Result<PathBuf, Stri
     let mut taut = Command::new(&alat.penaut.0);
     if alat.penaut.1 { taut.args(["-flavor", "wasm"]); }
     // Stack bayangan 8 MiB seperti stack utama native (bawaan wasm-ld 64 KiB: larik `[2000]int` lokal sudah meluap).
-    taut.args(["-m", "wasm32", "--gc-sections", "-z", "stack-size=8388608"]).arg(format!("-L{}", lib.display())).arg(lib.join("crt1-command.o"))
+    // `--fatal-warnings`: tanda tangan yang beda antara IR dan runtime (`i64` lawan `usize`) cuma PERINGATAN bagi `wasm-ld`,
+    // yang mengganti fungsinya dengan `unreachable` — trap saat jalan (#1538).
+    taut.args(["-m", "wasm32", "--gc-sections", "--fatal-warnings", "-z", "stack-size=8388608"]).arg(format!("-L{}", lib.display())).arg(lib.join("crt1-command.o"))
         .arg(&prog_o).arg(&c_o).arg(&runtime).arg("-lc").arg(&alat.builtins).arg("-o").arg(&taut_wasm);
     // Builtin jembatan dari goroutine pindah ke stack besar milik jembatan (`korutin_wasm.c`).
     if jembatan { taut.arg("--wrap=jrg_jembatan_panggil"); }

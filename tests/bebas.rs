@@ -236,6 +236,36 @@ fn main() {
   coba(|| dok::berkas_aman(5))
 }
 "#),
+    ("jwt:: dan dok:: web lewat jembatan mini", r#"fn coba(f) { match tangkap(f) { Result::Ok(v) => wok("ok", v), Result::Err(g) => wok("err", g.pesan) } }
+fn main() {
+  let k = "rahasia-yang-panjangnya-32-byte!"
+  let t = jwt::sign({"sub": "ani", "n": [1, 2.5, nil], "exp": 4102444800}, k).unwrap()
+  wok(t)
+  wok(jwt::verify(t, "rahasia-lain-yang-juga-32-byte!!"), jwt::verify("a.b", k))
+  wok(str::contains(jwt::verify(jwt::sign({"exp": 1000}, k).unwrap(), k).unwrap_err(), "kedaluwarsa (exp 1000"))
+  coba(|| jwt::sign({"a": 1}, "pendek"))
+  wok(dok::escape_html("<a href='x'>&\"</a>"), dok::escape_html(42), dok::escape_html(nil))
+  let h = dok::password_hash("sandi", 1000)
+  wok(str::starts_with(h, "pbkdf2$sha256$1000$"), len(h), dok::password_verify("sandi", h), dok::password_verify("Sandi", h))
+  wok(dok::password_needs_rehash(h, 1000), dok::password_needs_rehash(h))
+  coba(|| dok::password_hash("x", 5))
+  let c = dok::csrf_token(k, "sesi")
+  wok(dok::csrf_verify(c, k, "sesi"), dok::csrf_verify(c, k, "lain"), dok::csrf_verify(c + "x", k, "sesi"))
+  coba(|| dok::csrf_token(k, ""))
+  let r = "rahasia-sesi-yang-panjang"
+  let s = dok::session_encode([1, "dua"], r)
+  wok(dok::session_decode(s, r), dok::session_decode(s + "x", r))
+}
+"#),
+    ("fs::safe_join lewat jembatan mini (realpath sistem berkas RAM)", r#"fn main() {
+  let d = "/tmp/jrg-sj-bebas"
+  fs::mkdir(d + "/a")
+  fs::write(d + "/f", "x")
+  wok(fs::safe_join(d, "a/b.txt"), fs::safe_join(d + "/", "a"), fs::safe_join(d, "../x"))
+  wok(fs::safe_join(d + "/hilang", "a"), fs::safe_join(d + "/a/../a", "b"), fs::safe_join(d + "/f", "a"))
+  fs::delete(d)
+}
+"#),
     ("stack habis di main, defer tetap jalan", r#"fn turun(n: int) -> int { return turun(n + 1) + 1 }
 fn main() {
   defer wok("defer jalan")
@@ -683,4 +713,20 @@ fn konsol_layar_atas_variabel_bool() {
     if !ada_qemu() { eprintln!("dilewati: qemu-system-x86_64 tidak ada"); return; }
     let h = jalankan("package main\npub fn main() {\n    let b = true\n    asli::konsol_layar(b)\n    asli::konsol_layar(!b)\n    wok(\"ok\")\n}\n", &["--bebas"]);
     assert!(h.keluaran.contains("ok"), "{}{}", h.keluaran, h.galat);
+}
+
+/// Kalimat jembatan MINI (builtin murni tanpa pustaka `jrgc`) di kernel berbahasa Inggris: tabel terjemah kernel
+/// membawa unit `mini` (`llvm::terjemah::Jembatan::Mini`), jadi potongannya terjemahan seperti acuan.
+#[test]
+fn kalimat_jembatan_mini_berbahasa_inggris() {
+    if !ada_qemu() { eprintln!("dilewati: qemu-system-x86_64 tidak ada"); return; }
+    let dir = std::env::temp_dir().join(format!("jrg-uji-bebas-mini-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let f = dir.join("kernel.jrg");
+    std::fs::write(&f, "fn main() -> Result<int, string> {\n    wok(\"mulai\")\n    let v = toml::parse(\"a = \")?\n    Ok(0)\n}\n").unwrap();
+    let out = Command::new(jrgc()).arg(&f).arg("--bebas").arg("-o").arg(dir.join("kernel.elf")).env("JRG_BAHASA", "en").env("JRG_SOPAN", "1")
+        .stdin(Stdio::null()).output().unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+    let semua = format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+    assert!(semua.contains("mulai") && semua.contains("toml::parse: baris 1: a value is missing after `=`"), "{}", semua);
 }

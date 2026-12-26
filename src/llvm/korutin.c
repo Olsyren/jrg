@@ -46,6 +46,9 @@ typedef ucontext_t JrgKonteks;
 #endif
 
 void jrg_flush(int32_t);
+// Stack lega (#1396): penjelajah nilai berulang di IR pindah ke segmen baru kalau penunjuk bingkainya di bawah ini.
+extern uintptr_t jrg_stack_tipis;
+#define JRG_LEGA_SISA_KO ((uintptr_t)192 << 10)
 
 #define JRG_KO_STACK ((size_t)1 << 20)
 #define JRG_KO_SELAMAT ((size_t)8 << 20)
@@ -64,20 +67,34 @@ typedef struct JrgKo {
     int masa;                // badan sebuah Future/Task: gagalnya milik yang menunggu hasilnya
     char *selamat;           // stack penyelamat sesudah stack-nya habis (0 = belum)
     int32_t situs;
+    const void *rekursi;     // `jrg_rekursi` miliknya: panggilan rekursif yang hidup di stack-nya
     int64_t pilih;           // `select` yang tidur di antara putaran: cap kemajuan di awal putarannya (0 = bukan)
     int64_t pilih_awal;
     // Pemilik logis: korutin yang dibuat `tangkap`/`jrg_masa_lindung` bertindak atas nama pemanggilnya (kunci, aktor
     // jembatan), seperti di dua mesin ber-thread yang menjalankannya di thread yang sama (AGI-20261119-13/20261120-17).
     struct JrgKo *wakil;
+    // Badan `jrg_masa_lindung` memakai wilayah pemanggilnya (yang menunggu) dan mengembalikannya saat tamat.
+    struct JrgKo *wil_induk;
+    int wil_kembali;
+    int layan;               // `jrg_layan_*`: 1 penunggu `dok::serve` dan korutin handlernya, 2 diam menunggu jembatan
+    int jinak;               // badan `spawn` yang seluruhnya bersih (`jrg_ko_jinak`): tidak meloloskan nilai ke luar arenanya
+    int64_t diam_masa;       // hitungan pembersihan pelayanan saat ia mulai diam (-1 = tidak sedang diam)
+    int64_t diam_besar;      // bita titipan tunggu diamnya yang terakhir
+    uint64_t giat;           // masa pelayanan terakhir ia jalan dan mungkin masih memegang isi arena (0 = tidak)
+    // Lantai arena miliknya dan posisi arena saat ia terakhir pergi (`jrg_arena_lantai_pindah`).
+    uintptr_t lantai[4];
+    uintptr_t wil[8];        // wilayah pribadinya selagi ia tidak jalan (`jrg_wil_simpan`/`jrg_wil_muat`)
     int tunggu;              // badan `tangkap` yang sedang menunggu channel/kunci/hasil (ada di `jrg_ko_penunggu`)
     int buntu;               // kebuntuan ditemukan selagi ia menunggu: tunggunya jadi galat
     struct JrgKo *tunggu_next;
+    uintptr_t tipis;         // `jrg_stack_tipis` miliknya: di bawah alamat ini stack-nya dianggap menipis
     const void *asan_bawah;  // wilayah stack-nya untuk ASan (cuma dipakai biner ber-`-fsanitize=address`)
     size_t asan_ukuran;
     struct JrgKo *next;
 } JrgKo;
 
 extern int32_t jrg_situs;
+extern const void *volatile jrg_rekursi;
 static JrgKo jrg_ko_utama;
 static JrgKo *jrg_ko_kini = &jrg_ko_utama;
 // Naik tiap korutin yang bukan pemutar `select` jalan dan tiap kirim/terima `select` berhasil (AGI-20261119-52).
@@ -123,15 +140,40 @@ static char *jrg_ko_wasm_stack(JrgKo *k);
 static void jrg_ko_wasm_lepas(JrgKo *k);
 #endif
 
+void jrg_arena_lantai_pindah(uintptr_t (*keluar)[4], const uintptr_t (*masuk)[4]);
+void jrg_wil_simpan(uintptr_t (*buf)[8]);
+void jrg_wil_muat(const uintptr_t (*buf)[8]);
+void jrg_wil_mati(void);
+void jrg_wil_serah(uintptr_t (*buf)[8]);
+extern int64_t jrg_ko_ramai;
+
+static int jrg_layan_kotor = 1;                  // korutin di luar pelayanan sempat jalan sejak titik pelayanan
+// Korutin jinak yang jalan sejak titik pelayanan `jrg_layan_masa` dan belum tidur diam atau tamat.
+static uint64_t jrg_layan_masa = 1;
+static int64_t jrg_layan_giat;
+static void jrg_ko_giat(JrgKo *k, int ya) {
+    int kini = k->giat == jrg_layan_masa;
+    if (ya != kini) jrg_layan_giat += ya ? 1 : -1;
+    k->giat = ya ? jrg_layan_masa : 0;
+}
 static void jrg_ko_pindah(JrgKo *ke) {
     JrgKo *dari = jrg_ko_kini;
     if (ke == dari) return;
+    if (!ke->layan) { if (ke->jinak) jrg_ko_giat(ke, 1); else jrg_layan_kotor = 1; }
+    // Arena dipakai bersama: lantai pemulihan per korutin (`jrg_arena_lantai_pindah`).
+    jrg_wil_simpan(&dari->wil);
+    jrg_arena_lantai_pindah(&dari->lantai, (const uintptr_t (*)[4])&ke->lantai);
+    jrg_wil_muat((const uintptr_t (*)[8])&ke->wil);
     if (ke->pilih == 0) jrg_ko_jaman++;
     dari->tunda = jrg_tunda_kini;
     jrg_tunda_kini = ke->tunda;
     // Situs panggilan yang sedang ditunggu milik korutin itu sendiri, bukan yang mendapat giliran.
     dari->situs = jrg_situs;
     jrg_situs = ke->situs;
+    dari->rekursi = jrg_rekursi;
+    jrg_rekursi = ke->rekursi;
+    dari->tipis = jrg_stack_tipis;
+    jrg_stack_tipis = ke->tipis;
     jrg_ko_kini = ke;
 #if JRG_ASAN
     void *palsu = 0;
@@ -243,27 +285,59 @@ static void jrg_ko_jadwal(void) {
 static void jrg_kunci_tinggal(JrgKo *ko);
 
 // Stack korutin yang sudah selesai dilepas begitu kita tidak berdiri di atasnya lagi.
+#if !defined(__wasi__)
+// Stack korutin yang selesai disimpan (halaman penjaganya tetap) untuk korutin berikutnya: `mmap` + `mprotect` + `munmap`
+// + galat halaman adalah tiga perempat biaya sebuah `tangkap`. Di bawah ASan tidak: racun bingkai lamanya tertinggal.
+#define JRG_KO_SIMPAN 4
+static char *jrg_ko_simpanan[JRG_KO_SIMPAN];
+static int jrg_ko_simpanan_n;
+
+static char *jrg_ko_stack_baru(void) {
+    if (jrg_ko_simpanan_n) return jrg_ko_simpanan[--jrg_ko_simpanan_n];
+    char *s = mmap(0, JRG_KO_STACK, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (s != MAP_FAILED) mprotect(s, 4096, PROT_NONE);
+    return s;
+}
+
+static void jrg_ko_stack_lepas(char *s) {
+    if (!JRG_ASAN && jrg_ko_simpanan_n < JRG_KO_SIMPAN) jrg_ko_simpanan[jrg_ko_simpanan_n++] = s;
+    else munmap(s, JRG_KO_STACK);
+}
+#endif
+
 static void jrg_ko_lepas_mayat(void) {
     if (jrg_ko_mayat && jrg_ko_mayat != jrg_ko_kini) {
 #if defined(__wasi__)
         jrg_ko_wasm_lepas(jrg_ko_mayat);
 #else
-        munmap(jrg_ko_mayat->stack, JRG_KO_STACK);
+        jrg_ko_stack_lepas(jrg_ko_mayat->stack);
         if (jrg_ko_mayat->selamat) munmap(jrg_ko_mayat->selamat, JRG_KO_SELAMAT);
 #endif
+        // Catatannya ikut dilepas: dulu di arena, ±1 KB (konteks CPU) per goroutine/Task/Future yang tak pernah kembali.
+        free(jrg_ko_mayat);
         jrg_ko_mayat = 0;
     }
 }
 
+void jrg_panik_lepas_ko(uintptr_t id);
+
+static JrgKo *jrg_ko_lanjut;                    // giliran berikutnya sesudah `jrg_ko_tamat` (0 = penjadwal yang memilih)
 static void jrg_ko_tamat(JrgKo *k) {
     // Mayat sebelumnya dilepas dulu: dulu cuma satu yang diingat, jadi korutin yang selesai beruntun sebelum `spawn`
     // berikutnya membocorkan stack 1 MiB masing-masing (AGI-20261119-12).
     jrg_ko_lepas_mayat();
+    // Status panik miliknya dibuang: alamat catatannya bisa dipakai ulang korutin berikutnya.
+    jrg_panik_lepas_ko((uintptr_t)k);
+    if (k->wil_induk) { jrg_wil_serah(&k->wil_induk->wil); k->wil_induk->wil_kembali = 1; } else jrg_wil_mati();
     jrg_kunci_tinggal(k);
+    if (k->jinak) jrg_ko_giat(k, 0);
     jrg_ko_hidup--;
+    jrg_ko_ramai = jrg_ko_hidup;
     if (jrg_ko_hidup == 0 && jrg_ko_utama_menunggu) { jrg_ko_utama_menunggu = 0; jrg_ko_antre(&jrg_ko_utama); }
     jrg_ko_mayat = k;
-    jrg_ko_jadwal();
+    JrgKo *lanjut = jrg_ko_lanjut;
+    jrg_ko_lanjut = 0;
+    if (lanjut) jrg_ko_pindah(lanjut); else jrg_ko_jadwal();
 }
 
 static void jrg_ko_masuk(void) {
@@ -285,6 +359,7 @@ int jrg_ko_gugur(int tanya) {
 }
 
 static int jrg_ko_baru_masa;
+static JrgKo *jrg_ko_terbaru;
 static JrgKo *jrg_ko_baru_wakil;
 static JrgKo *jrg_ko_efektif(void) { return jrg_ko_kini->wakil ? jrg_ko_kini->wakil : jrg_ko_kini; }
 // Korutin berikutnya yang dibuat bertindak atas nama korutin yang sedang jalan.
@@ -293,27 +368,34 @@ void jrg_ko_wakil_berikut(void) { jrg_ko_baru_wakil = jrg_ko_efektif(); }
 // `fn(arg)` jadi goroutine baru; ia mulai jalan saat yang sekarang menunggu atau selesai.
 void jrg_ko_spawn(void (*fn)(void *), void *arg) {
     jrg_ko_lepas_mayat();
-    JrgKo *k = jrg_alloc((int64_t)sizeof(JrgKo), 16);
-    memset(k, 0, sizeof *k);
+    // Di `malloc`, bukan arena: hidupnya lepas dari putaran mana pun, dan dilepas bersama stack-nya (`jrg_ko_lepas_mayat`).
+    JrgKo *k = calloc(1, sizeof(JrgKo));
+    if (k == 0) {
+        static const char pesan[] = "spawn: tidak bisa memesan catatan goroutine baru (memori habis)";
+        jrg_panic((const unsigned char *)pesan, (int64_t)(sizeof pesan - 1));
+    }
     k->fn = fn;
     k->arg = arg;
     k->masa = jrg_ko_baru_masa;
     jrg_ko_baru_masa = 0;
     k->wakil = jrg_ko_baru_wakil;
     jrg_ko_baru_wakil = 0;
+    jrg_ko_terbaru = k;
 #if defined(__wasi__)
     k->stack = jrg_ko_wasm_stack(k);
     if (k->stack == 0) {
 #else
-    k->stack = mmap(0, JRG_KO_STACK, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    k->stack = jrg_ko_stack_baru();
     if (k->stack == MAP_FAILED) {
 #endif
         static const char pesan[] = "spawn: tidak bisa memesan stack untuk goroutine baru (memori habis)";
         jrg_panic((const unsigned char *)pesan, (int64_t)(sizeof pesan - 1));
     }
+#if !defined(__wasi__)
+    k->tipis = (uintptr_t)k->stack + JRG_LEGA_SISA_KO;
+#endif
 #if defined(__wasi__)
 #elif defined(__ANDROID__) || defined(JRG_BEBAS)
-    mprotect(k->stack, 4096, PROT_NONE);
     // Bingkai awal: register nol, alamat kembali `jrg_ko_masuk`, puncaknya rata 16 byte.
     uintptr_t puncak = ((uintptr_t)k->stack + JRG_KO_STACK) & ~(uintptr_t)15;
     void **bingkai = (void **)(puncak - JRG_KO_BINGKAI);
@@ -321,7 +403,6 @@ void jrg_ko_spawn(void (*fn)(void *), void *arg) {
     bingkai[JRG_KO_KEMBALI] = (void *)jrg_ko_masuk;
     k->ctx.sp = bingkai;
 #else
-    mprotect(k->stack, 4096, PROT_NONE);
     getcontext(&k->ctx);
     k->ctx.uc_stack.ss_sp = k->stack;
     k->ctx.uc_stack.ss_size = JRG_KO_STACK;
@@ -331,6 +412,7 @@ void jrg_ko_spawn(void (*fn)(void *), void *arg) {
     k->asan_bawah = k->stack;
     k->asan_ukuran = JRG_KO_STACK;
     jrg_ko_hidup++;
+    jrg_ko_ramai = jrg_ko_hidup;
     jrg_ko_antre(k);
 }
 
@@ -356,6 +438,7 @@ void jrg_ko_serah(void) {
 
 // Tidur `mikro` mikrodetik; goroutine lain jalan selama itu.
 void jrg_ko_tidur(int64_t mikro) {
+    jrg_flush(0);  // pengaman stdout: `sleep` menguras penampung, seperti acuan
     if (mikro <= 0) return;
     if (jrg_ko_hidup == 0 && jrg_ko_kini == &jrg_ko_utama) {
         struct timespec ts = { (time_t)(mikro / 1000000), (long)(mikro % 1000000) * 1000 };
@@ -394,6 +477,121 @@ int jrg_ko_di_stack(uintptr_t alamat) {
     if (k->selamat && alamat >= (uintptr_t)k->selamat && alamat < (uintptr_t)k->selamat + JRG_KO_SELAMAT) return 1;
     return k->stack != 0 && alamat >= (uintptr_t)k->stack && alamat < (uintptr_t)k->stack + JRG_KO_STACK;
 }
+
+// ── Stack lega (#1396) — padanan `interpreter::di_stack_lega`: penjelajah nilai berulang (`@tampil.tipe.T`,
+// `@sama.tipe.T`) yang stack-nya menipis melanjutkan panggilan itu di SEGMEN baru, lalu kembali. Segmen dipakai ulang;
+// yang tidak bisa dipesan = "memori habis". Kodenya tetap rekursif, jadi urutan dan hook pemakai sama dengan acuan.
+#define JRG_LEGA_SEGMEN ((size_t)64 << 20)
+#define JRG_LEGA_SISA ((uintptr_t)256 << 10)
+#define JRG_LEGA_CADANGAN 8
+static char *jrg_lega_cadangan[JRG_LEGA_CADANGAN];
+static int jrg_lega_n;
+static char *jrg_lega_aktif[256];                // segmen yang sedang dipakai, untuk penangan SIGSEGV
+static int jrg_lega_dalam;
+static void (*jrg_lega_fn)(void *);
+static void *jrg_lega_arg;
+
+// Penangan SIGSEGV: alamat di halaman penjaga sebuah segmen aktif = stack habis.
+int jrg_lega_di_segmen(uintptr_t alamat) {
+    for (int i = 0; i < jrg_lega_dalam && i < 256; i++) {
+        uintptr_t b = (uintptr_t)jrg_lega_aktif[i];
+        if (alamat >= b && alamat < b + JRG_LEGA_SEGMEN) return 1;
+    }
+    return 0;
+}
+
+#if defined(__wasi__)
+void jrg_stack_lega(void (*f)(void *), void *arg) { f(arg); }
+#else
+static char *jrg_lega_ambil(void) {
+    if (jrg_lega_n > 0) return jrg_lega_cadangan[--jrg_lega_n];
+    char *s = mmap(0, JRG_LEGA_SEGMEN, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
+    if (s == MAP_FAILED) {
+        static const char pesan[] = "memori habis: stack tambahan untuk nilai bersarang dalam tidak bisa dipesan";
+        jrg_panic((const unsigned char *)pesan, (int64_t)(sizeof pesan - 1));
+    }
+    mprotect(s, 4096, PROT_NONE);
+    return s;
+}
+static void jrg_lega_kembalikan(char *s) {
+    if (jrg_lega_n < JRG_LEGA_CADANGAN) jrg_lega_cadangan[jrg_lega_n++] = s;
+    else munmap(s, JRG_LEGA_SEGMEN);
+}
+#if JRG_ASAN
+// ASan diberi tahu dua arah: masuk segmen dan kembali ke stack asal (pola `jrg_ko_pindah`).
+static const void *jrg_lega_asal_bawah;
+static size_t jrg_lega_asal_ukuran;
+static void *jrg_lega_palsu;
+#define JRG_LEGA_TIBA() __sanitizer_finish_switch_fiber(jrg_lega_palsu, &jrg_lega_asal_bawah, &jrg_lega_asal_ukuran)
+#define JRG_LEGA_PULANG() __sanitizer_start_switch_fiber(&jrg_lega_palsu, jrg_lega_asal_bawah, jrg_lega_asal_ukuran)
+#else
+#define JRG_LEGA_TIBA() ((void)0)
+#define JRG_LEGA_PULANG() ((void)0)
+#endif
+#if defined(__ANDROID__) || defined(JRG_BEBAS)
+static void **jrg_lega_balik;
+static void jrg_lega_masuk(void) {
+    JRG_LEGA_TIBA();
+    void (*f)(void *) = jrg_lega_fn;
+    void *arg = jrg_lega_arg;
+    void **balik = jrg_lega_balik;
+    f(arg);
+    JRG_LEGA_PULANG();
+    void *buang;
+    jrg_ko_tukar(&buang, *balik);
+}
+#else
+static void jrg_lega_masuk(void) {
+    JRG_LEGA_TIBA();
+    jrg_lega_fn(jrg_lega_arg);
+    JRG_LEGA_PULANG();
+}
+#endif
+
+void jrg_stack_lega(void (*f)(void *), void *arg) {
+    char *seg = jrg_lega_ambil();
+    uintptr_t lama = jrg_stack_tipis;
+    if (jrg_lega_dalam < 256) jrg_lega_aktif[jrg_lega_dalam] = seg;
+    jrg_lega_dalam++;
+    jrg_stack_tipis = (uintptr_t)seg + 4096 + JRG_LEGA_SISA;
+    jrg_lega_fn = f;
+    jrg_lega_arg = arg;
+#if JRG_ASAN
+    void *palsu_lama = jrg_lega_palsu;
+    const void *bawah_lama = jrg_lega_asal_bawah;
+    size_t ukuran_lama = jrg_lega_asal_ukuran;
+    __sanitizer_start_switch_fiber(&jrg_lega_palsu, seg, JRG_LEGA_SEGMEN);
+#endif
+#if defined(__ANDROID__) || defined(JRG_BEBAS)
+    uintptr_t puncak = ((uintptr_t)seg + JRG_LEGA_SEGMEN) & ~(uintptr_t)15;
+    void **bingkai = (void **)(puncak - JRG_KO_BINGKAI);
+    memset(bingkai, 0, JRG_KO_BINGKAI);
+    bingkai[JRG_KO_KEMBALI] = (void *)jrg_lega_masuk;
+    void *simpan = 0;
+    void **balik_lama = jrg_lega_balik;
+    jrg_lega_balik = &simpan;
+    jrg_ko_tukar(&simpan, bingkai);
+    jrg_lega_balik = balik_lama;
+#else
+    ucontext_t balik, baru;
+    getcontext(&baru);
+    baru.uc_stack.ss_sp = seg;
+    baru.uc_stack.ss_size = JRG_LEGA_SEGMEN;
+    baru.uc_link = &balik;
+    makecontext(&baru, jrg_lega_masuk, 0);
+    swapcontext(&balik, &baru);
+#endif
+#if JRG_ASAN
+    __sanitizer_finish_switch_fiber(jrg_lega_palsu, 0, 0);
+    jrg_lega_palsu = palsu_lama;
+    jrg_lega_asal_bawah = bawah_lama;
+    jrg_lega_asal_ukuran = ukuran_lama;
+#endif
+    jrg_lega_dalam--;
+    jrg_stack_tipis = lama;
+    jrg_lega_kembalikan(seg);
+}
+#endif
 
 // Dari penangan sinyal stack habis: lanjutkan `fn` di stack baru milik korutin ini, supaya
 // `defer`-nya bisa jalan. Jawab 0 kalau stack penyelamatnya sendiri yang habis.
@@ -449,7 +647,24 @@ typedef struct {
     int64_t gagal_n;
     JrgTunggu *penerima, *penerima_ekor, *pengirim, *pengirim_ekor;
     struct JrgTawar *tawar;  // `select` yang menunggu menerima dari kanal tanpa penyangga ini
+    struct JrgChanCatat *catat;
 } JrgChan;
+
+// Penyangga channel tinggal di `malloc`, channelnya di arena: pemulihan yang membuang channelnya melepas penyangganya
+// lewat catatan ini (#1543). Catatannya sendiri di `malloc`, jadi tidak pernah membaca channel yang sudah dibuang.
+typedef struct JrgChanCatat { struct JrgChanCatat *next; uintptr_t alamat; char *buf; } JrgChanCatat;
+static JrgChanCatat *jrg_chan_daftar;
+int64_t jrg_chan_n;
+
+void jrg_chan_pulih(uintptr_t kursor, uintptr_t chunk) {
+    while (jrg_chan_daftar && jrg_arena_di_atas(jrg_chan_daftar->alamat, kursor, chunk)) {
+        JrgChanCatat *k = jrg_chan_daftar;
+        jrg_chan_daftar = k->next;
+        jrg_chan_n--;
+        free(k->buf);
+        free(k);
+    }
+}
 
 // Tawaran terima `select` (AGI-20261119-52): selama terbuka, pengirim boleh menyerahkan nilainya ke slot heap entri
 // kanalnya. Dua `select` yang berhadapan di kanal tanpa penyangga dulu tidak pernah bertemu.
@@ -459,6 +674,12 @@ typedef struct JrgTawar { JrgPilih *p; void *slot; struct JrgTawar *next; } JrgT
 static int jrg_ch_ke_tawaran(JrgChan *c, const void *v);
 
 static void jrg_ch_panik(const char *s) { jrg_panic((const unsigned char *)s, (int64_t)strlen(s)); }
+
+static char *jrg_ch_pesan_ruang(int64_t n) {
+    char *b = malloc((size_t)n);
+    if (b == 0) jrg_ch_panik("memori habis: penyangga channel");
+    return b;
+}
 
 void *jrg_chan_new(int64_t kap, int64_t esize) {
     // Ditolak seperti acuan; dulu diam-diam jadi 0 (AGI-20261119-12).
@@ -472,7 +693,13 @@ void *jrg_chan_new(int64_t kap, int64_t esize) {
     c->kap = kap;
     c->esize = esize;
     c->ruang = kap < 8 ? kap : 8;
-    c->buf = jrg_alloc((c->ruang > 0 ? c->ruang : 1) * (esize > 0 ? esize : 1), 8);
+    // Penyangga di `malloc`, bukan arena: ia tumbuh saat `send` (mungkin di loop yang dipulihkan) sementara channelnya
+    // lahir di luar loop — penyangga baru di arena ikut terbebas oleh pemulihan (handle pesan jadi sampah, SIGSEGV).
+    c->buf = jrg_ch_pesan_ruang((c->ruang > 0 ? c->ruang : 1) * (esize > 0 ? esize : 1));
+    c->catat = (JrgChanCatat *)jrg_ch_pesan_ruang((int64_t)sizeof(JrgChanCatat));
+    *c->catat = (JrgChanCatat){ jrg_chan_daftar, (uintptr_t)c, c->buf };
+    jrg_chan_daftar = c->catat;
+    jrg_chan_n++;
     return c;
 }
 
@@ -516,10 +743,12 @@ static void jrg_ch_tumbuh(JrgChan *c) {
     int64_t baru = c->ruang > c->kap / 2 ? c->kap : c->ruang * 2;
     int64_t es = c->esize > 0 ? c->esize : 1;
     if (baru > INT64_MAX / es) jrg_ch_panik("memori habis: kapasitas channel melebihi alamat yang ada");
-    char *b = jrg_alloc(baru * es, 8);
+    char *b = jrg_ch_pesan_ruang(baru * es);
     for (int64_t i = 0; i < c->n; i++)
         jrg_ch_salin(b + i * c->esize, c->buf + ((c->kepala + i) % c->ruang) * c->esize, (size_t)c->esize);
+    free(c->buf);
     c->buf = b;
+    c->catat->buf = b;
     c->ruang = baru;
     c->kepala = 0;
 }
@@ -604,6 +833,18 @@ void jrg_chan_send(JrgChan *c, const void *v, int64_t esize) {
     jrg_ch_antre(&c->pengirim, &c->pengirim_ekor, &saya);
     jrg_ko_tunggu_ch(&c->pengirim, &c->pengirim_ekor, &saya);
     if (!saya.beres) jrg_ch_panik("channel sudah ditutup: tidak bisa kirim lagi");
+}
+
+// Kiriman yang jadi tindakan TERAKHIR korutin ini: kalau penerimanya sudah menunggu, korutin ini tamat dulu, baru penerimanya
+// jalan. Giliran sesudahnya sama dengan `jrg_chan_send`, tapi goroutine tanpa pekerjaan tidak lagi terhitung hidup (#1546).
+void jrg_chan_send_akhir(JrgChan *c, const void *v, int64_t esize) {
+    JrgKo *k = jrg_ko_kini;
+    JrgTunggu *t = c->tutup || k == &jrg_ko_utama ? 0 : jrg_ch_ambil(&c->penerima, &c->penerima_ekor);
+    if (!t) { jrg_chan_send(c, v, esize); return; }
+    jrg_ch_salin(t->data, v, (size_t)c->esize);
+    t->beres = 1;
+    jrg_ko_lanjut = t->k;
+    jrg_ko_tamat(k);
 }
 
 // 1 ada nilai yang langsung diambil, 0 harus menunggu, 2 tertutup dan kosong.
@@ -716,7 +957,7 @@ int jrg_masa_gagal(const char *s, int64_t n) {
     jrg_kunci_tinggal(k);
     char *nol = jrg_alloc(c->esize > 0 ? c->esize : 1, 8);
     memset(nol, 0, (size_t)(c->esize > 0 ? c->esize : 1));
-    jrg_chan_send(c, nol, c->esize);
+    jrg_chan_send_akhir(c, nol, c->esize);
     jrg_ko_tamat(k);
     return 1;
 }
@@ -772,6 +1013,124 @@ int32_t jrg_masa_coba(JrgChan *c, void *out, int64_t mikro, const char *nama, in
     }
 }
 
+// ── pelayanan (`dok::serve`): handler yang menulis `var` modul ──
+// Titik arena diambil saat handler mulai jalan sendirian; begitu tidak ada handler yang tersisa, semua yang lahir sejak
+// titik itu sampah kecuali isi `var` modul, yang diboyong (`jrg_modul_boyong`). Penjaga saat kompilasi menjamin handler
+// tidak meloloskan apa pun lewat jalan lain; korutin di luar pelayanan yang sempat jalan menggugurkan titiknya.
+_Bool jrg_evak_perlu(const void *titik, const int64_t *ambang);
+void jrg_evak_mulai(const void *titik);
+_Bool jrg_evak_tengah(void);
+_Bool jrg_wil_aktif(void);
+int64_t jrg_evak_ambang_ramai(int64_t ambang);
+void jrg_evak_selesai(const void *titik, int64_t *ambang);
+void jrg_arena_titik(void *titik);
+void jrg_arena_lantai_ke(const void *titik);
+__attribute__((weak)) void jrg_modul_boyong(int32_t masuk);
+struct JrgSel;
+extern struct JrgSel *jrg_sel;
+void jrg_sel_jelajah(int32_t masuk);
+void jrg_evak_kuras(void);
+// Yang masih dipakai sesudah pelayanan: `var` modul dan isi kotak tangkapan yang ditulis handler (#1607).
+static void jrg_layan_boyong(int32_t masuk) {
+    if (jrg_modul_boyong != 0) jrg_modul_boyong(masuk);
+    jrg_sel_jelajah(masuk);
+    jrg_evak_kuras();
+}
+static uintptr_t jrg_layan_titik[2];
+static int64_t jrg_layan_ambang = 1 << 20, jrg_layan_jalan;
+static int jrg_layan_ada;                        // `dok::serve` sudah mulai melayani
+static int64_t jrg_layan_bersih, jrg_diam_besar;   // kali arena dibersihkan pelayanan; titipan tunggu diam terbesar (bita)
+
+// `layan`: 1 korutin pelayanan; 2 diam — cuma menunggu jawaban jembatan, tidak menyentuh nilai program, jadi gilirannya
+// tidak menggugurkan titik. Pergantian tanda menggugurkannya (yang keluar dari diam menjalankan program lagi).
+int32_t jrg_layan_tanda(int32_t v) {
+    int32_t lama = jrg_ko_kini->layan;
+    if (v == lama || (v == 2 && lama == 1)) return lama;
+    jrg_ko_kini->layan = v;
+    if (v == 1) jrg_layan_ada = 1;
+    jrg_layan_kotor = 1;
+    return lama;
+}
+
+// Titik pelayanan diambil (ulang) saat tidak ada handler yang jalan: korutin asing sempat jalan, titiknya hilang dari rantai
+// arena, atau goroutine jinak yang lama terjaga menahannya selagi sampahnya banyak.
+_Bool jrg_titik_hilang(const void *titik);
+static void jrg_layan_titik_baru(void) {
+    // Selalu di atas ambang pembersihan: sampah yang dilewati titik baru tidak pernah kembali.
+    int64_t mib = jrg_diam_besar > (1 << 16) ? jrg_diam_besar * 8 : 1 << 20;
+    if (mib < jrg_layan_ambang * 2) mib = jrg_layan_ambang * 2;
+    if (!jrg_layan_kotor && !jrg_titik_hilang(jrg_layan_titik)
+        && !(jrg_layan_giat > 0 && jrg_evak_perlu(jrg_layan_titik, &mib))) return;
+    jrg_arena_titik(jrg_layan_titik);
+    jrg_layan_kotor = 0;
+    jrg_layan_masa++;
+    jrg_layan_giat = 0;
+}
+// Sampah sejak titik pelayanan dibuang; `var` modul yang lahir sesudahnya diboyong. Cuma tanpa handler yang jalan.
+static void jrg_layan_bereskan(void) {
+    if (jrg_layan_kotor || jrg_layan_giat > 0 || (jrg_modul_boyong == 0 && jrg_sel == 0)) return;
+    // Ada goroutine lain (selain yang ini): titiknya bisa gugur begitu ia jalan, jadi sampahnya dibereskan sebelum itu.
+    int64_t ambang = jrg_ko_hidup > 1 ? jrg_evak_ambang_ramai(jrg_layan_ambang) : jrg_layan_ambang;
+    if (!jrg_evak_perlu(jrg_layan_titik, &ambang)) return;
+    jrg_arena_lantai_ke(jrg_layan_titik);
+    jrg_evak_mulai(jrg_layan_titik);
+    jrg_layan_boyong(0);
+    if (jrg_evak_tengah()) { jrg_layan_bersih++; jrg_layan_boyong(1); }
+    jrg_evak_selesai(jrg_layan_titik, &jrg_layan_ambang);
+}
+
+// Awal badan `spawn` yang jinak. Ia sudah menggugurkan titik saat pertama kali mendapat giliran, jadi tangkapannya di bawah
+// titik berikutnya.
+void jrg_ko_jinak(void) { jrg_ko_kini->jinak = 1; jrg_ko_kini->diam_masa = -1; }
+
+// Tunggu yang diam (`codegen_diam.rs`). `mau`: pelayanan sedang berjalan dan goroutine ini jinak (`berwilayah`: titik simpan
+// putarannya ada di wilayah pribadi, jadi wilayahnya wajib aktif). Titipan besar cuma disalin kalau sampahnya jauh lebih besar.
+void jrg_arena_lantai_sini(void);
+int64_t jrg_pesan_ukuran(int64_t h);
+int32_t jrg_ko_diam_mau(int32_t berwilayah) {
+    if (!jrg_ko_kini->jinak || !jrg_layan_ada || (berwilayah && !jrg_wil_aktif())) return 0;
+    if (jrg_ko_kini->diam_besar <= 1 << 16) return 1;
+    int64_t ambang = jrg_ko_kini->diam_besar * 4;
+    return jrg_evak_perlu(jrg_layan_titik, &ambang);
+}
+void jrg_ko_diam(int64_t h) {
+    int64_t n = jrg_pesan_ukuran(h);
+    jrg_ko_kini->diam_besar = n;
+    if (n > jrg_diam_besar) jrg_diam_besar = n;
+    jrg_ko_giat(jrg_ko_kini, 0);
+    jrg_ko_kini->diam_masa = jrg_layan_bersih;
+    // Tidak ada handler yang jalan: sampahnya dibereskan di sini, supaya server yang sepi pengunjung pun tidak menumpuk.
+    if (jrg_layan_jalan == 0 && !jrg_wil_aktif()) { jrg_layan_titik_baru(); jrg_layan_bereskan(); }
+}
+// 1 kalau arena bersama dibersihkan selagi ia diam: semua alamat lama di sana tidak sah lagi.
+int32_t jrg_ko_diam_bangun(void) {
+    JrgKo *k = jrg_ko_kini;
+    if (!k->jinak || k->diam_masa < 0) return 0;
+    int32_t bersih = k->diam_masa != jrg_layan_bersih;
+    k->diam_masa = -1;
+    jrg_ko_giat(k, 1);
+    if (bersih) jrg_arena_lantai_sini();
+    return bersih;
+}
+
+void jrg_layan_luncur(void (*fn)(void *), void *arg) { jrg_ko_spawn(fn, arg); jrg_ko_terbaru->layan = 1; }
+
+// `ragam`: 0 fungsi yang tidak terbukti bersih, 1 bersih (di wilayah), 2 bersih tapi menulis `var` modul.
+void jrg_layan_mulai(int64_t ragam) {
+    if (jrg_ko_kini->layan != 1) { jrg_layan_kotor = 1; return; }
+    if (jrg_layan_jalan++ == 0) jrg_layan_titik_baru();
+    if (ragam == 0) jrg_layan_kotor = 1;
+}
+
+// `lolos`: sebuah nilai fungsi program ikut menyeberang dan masih menunjuk arena.
+void jrg_layan_akhir(int64_t ragam, int32_t lolos) {
+    if (jrg_ko_kini->layan != 1) return;
+    jrg_layan_jalan--;
+    // Wilayah yang tertinggal aktif (handler gagal di dalam putaran) baru diadopsi arena saat korutin ini tamat.
+    if (lolos || ragam == 0 || jrg_wil_aktif()) jrg_layan_kotor = 1;
+    if (jrg_layan_jalan == 0) jrg_layan_bereskan();
+}
+
 // Fungsi milik program yang dipanggil balik dari `jrgc`: jalan sebagai badan tugas, dan kalau gagal
 // galatnya DIKEMBALIKAN (-1, kalimatnya di `pesan`), tidak menghentikan proses.
 int32_t jrg_masa_lindung(void (*jalan)(void *), void *env, const char **pesan, int64_t *n) {
@@ -789,9 +1148,15 @@ int32_t jrg_masa_lindung(void (*jalan)(void *), void *env, const char **pesan, i
     }
 #endif
     jrg_ko_wakil_berikut();
+    jrg_ko_terbaru = 0;
     JrgChan *c = jrg_masa_baru(jalan, env, NULL, 0, 1);
+    // Pemanggil cuma menunggu badannya: badan itu jalan di wilayahnya, seperti kalau ditulis di tempat.
+    JrgKo *anak = jrg_ko_terbaru;
+    if (anak) { anak->wil_induk = jrg_ko_kini; anak->layan = jrg_ko_kini->layan == 1; jrg_wil_serah(&anak->wil); }
     char nol[8];
     jrg_chan_recv(c, nol, 0);
+    // Hasilnya bisa sampai sebelum badannya tamat: wilayahnya baru kembali saat tamat.
+    if (anak) { while (!jrg_ko_kini->wil_kembali) jrg_ko_serah(); jrg_ko_kini->wil_kembali = 0; }
     if (!c->gagal) return 0;
     *pesan = c->gagal;
     *n = c->gagal_n;
@@ -841,14 +1206,29 @@ void *jrg_atom_baru(int64_t awal) {
 
 // ── Mutex: kunci berpemilik; yang menunggu diparkir sampai kuncinya lepas ──
 // `ko`: korutin yang benar-benar mengunci (badan `tangkap` mengunci atas nama pemanggilnya, `pemilik`).
-typedef struct JrgKunci { JrgKo *pemilik; JrgKo *ko; JrgKo *antre; int ditinggal; int dijaga; struct JrgKunci *next; } JrgKunci;
-static JrgKunci *jrg_kunci_semua;
+typedef struct JrgKunci { JrgKo *pemilik; JrgKo *ko; JrgKo *antre; int ditinggal; int dijaga; } JrgKunci;
+// Cuma kunci yang SEDANG dipegang, catatannya di `malloc`: kunci sementara boleh ikut dipulihkan arena, dan goroutine yang
+// tamat tidak menelusuri semua kunci yang pernah dibuat (#1549).
+typedef struct JrgKunciCatat { JrgKunci *k; struct JrgKunciCatat *next; } JrgKunciCatat;
+static JrgKunciCatat *jrg_kunci_dipegang;
+int64_t jrg_kunci_n;
+
+static void jrg_kunci_lupa(JrgKunciCatat **p) {
+    JrgKunciCatat *c = *p;
+    *p = c->next;
+    jrg_kunci_n--;
+    free(c);
+}
+
+// Kunci yang dibuang pemulihan arena selagi masih terkunci.
+void jrg_kunci_pulih(uintptr_t kursor, uintptr_t chunk) {
+    for (JrgKunciCatat **p = &jrg_kunci_dipegang; *p;)
+        if (jrg_arena_di_atas((uintptr_t)(*p)->k, kursor, chunk)) jrg_kunci_lupa(p); else p = &(*p)->next;
+}
 
 void *jrg_kunci_baru(void) {
     JrgKunci *k = jrg_alloc((int64_t)sizeof(JrgKunci), 8);
     memset(k, 0, sizeof *k);
-    k->next = jrg_kunci_semua;
-    jrg_kunci_semua = k;
     return k;
 }
 
@@ -887,6 +1267,11 @@ void jrg_kunci_kunci(JrgKunci *k, int32_t dijaga, const char *nama, int64_t nl) 
             jrg_ko_gagal_buntu();
         }
     }
+    JrgKunciCatat *c = malloc(sizeof *c);
+    if (!c) jrg_ch_panik("memori habis");
+    *c = (JrgKunciCatat){ k, jrg_kunci_dipegang };
+    jrg_kunci_dipegang = c;
+    jrg_kunci_n++;
     k->pemilik = jrg_ko_efektif();
     k->ko = jrg_ko_kini;
     k->dijaga = dijaga;
@@ -900,6 +1285,7 @@ void jrg_kunci_lepas(JrgKunci *k, const char *nama, int64_t nl) {
         "yang boleh melepas");
     k->pemilik = 0;
     k->ko = 0;
+    for (JrgKunciCatat **p = &jrg_kunci_dipegang; *p; p = &(*p)->next) if ((*p)->k == k) { jrg_kunci_lupa(p); break; }
     jrg_kunci_bangun(k);
 }
 
@@ -907,8 +1293,10 @@ void jrg_kunci_lepas(JrgKunci *k, const char *nama, int64_t nl) {
 // Badan `tangkap` yang gagal di tengah `mutex::with_lock` melepas kunci pemanggilnya (dulu tertinggal terkunci).
 static void jrg_ptr_tinggal(JrgKo *ko);
 static void jrg_kunci_tinggal(JrgKo *ko) {
-    for (JrgKunci *k = jrg_kunci_semua; k; k = k->next) {
-        if (!k->pemilik || (k->pemilik != ko && !(k->ko == ko && k->dijaga))) continue;
+    for (JrgKunciCatat **p = &jrg_kunci_dipegang; *p;) {
+        JrgKunci *k = (*p)->k;
+        if (k->pemilik != ko && !(k->ko == ko && k->dijaga)) { p = &(*p)->next; continue; }
+        jrg_kunci_lupa(p);
         k->pemilik = 0;
         k->ko = 0;
         if (!k->dijaga) k->ditinggal = 1;
@@ -918,28 +1306,68 @@ static void jrg_kunci_tinggal(JrgKo *ko) {
 }
 
 // ── ptr::: sel bersama; `ptr::update` memegangnya selama fungsinya jalan, yang lain menunggu ──
-typedef struct { JrgAny isi; JrgKo *pemilik, *ko, *antre; int32_t hidup; } JrgSelPtr;
-static JrgSelPtr **jrg_ptr_sel;
-static int64_t jrg_ptr_n, jrg_ptr_kap;
+// Isinya di arena kecil milik sel (`pesan`, sama dengan pesan channel), jadi loop yang memakai sel boleh dipulihkan; yang tak
+// bisa disalin tinggal di arena bersama di bawah lantai tetap. Selnya di `malloc`, dilepas saat di-free (#1549).
+typedef struct JrgSelPtr { JrgAny isi; int64_t pesan; JrgKo *pemilik, *ko, *antre; int32_t hidup; int64_t id; struct JrgSelPtr *next; } JrgSelPtr;
+#define JRG_PTR_HAL 1024
+// Id tidak pernah dipakai ulang (yang basi harus ketahuan), jadi tabelnya per halaman: halaman yang semua selnya mati dilepas.
+typedef struct { int32_t hidup; JrgSelPtr *sel[JRG_PTR_HAL]; } JrgPtrHal;
+static JrgPtrHal **jrg_ptr_hal;
+static int64_t jrg_ptr_n, jrg_ptr_hal_kap;
+static JrgSelPtr *jrg_ptr_dipegang;   // cuma yang di dalam `ptr::update`
 
-int64_t jrg_ptr_baru(JrgAny *v) {
-    if (jrg_ptr_n == jrg_ptr_kap) {
-        int64_t kap = jrg_ptr_kap ? jrg_ptr_kap * 2 : 16;
-        JrgSelPtr **baru = jrg_alloc(kap * (int64_t)sizeof(JrgSelPtr *), 8);
-        if (jrg_ptr_n) memcpy(baru, jrg_ptr_sel, (size_t)jrg_ptr_n * sizeof(JrgSelPtr *));
-        jrg_ptr_sel = baru;
-        jrg_ptr_kap = kap;
-    }
-    JrgSelPtr *s = jrg_alloc((int64_t)sizeof(JrgSelPtr), 8);
-    memset(s, 0, sizeof *s);
-    s->isi = *v;
-    jrg_any_salin(&s->isi);
-    s->hidup = 1;
-    jrg_ptr_sel[jrg_ptr_n++] = s;
-    return jrg_ptr_n;
+void jrg_pesan_lepas(int64_t h);
+void jrg_arena_lantai_tetap(void);
+
+static void *jrg_ptr_pesan(void *lama, size_t n) {
+    void *b = realloc(lama, n);
+    if (!b) jrg_ch_panik("memori habis");
+    return b;
 }
 
-static JrgSelPtr *jrg_ptr_cari(int64_t id) { return id >= 1 && id <= jrg_ptr_n ? jrg_ptr_sel[id - 1] : 0; }
+static JrgSelPtr *jrg_ptr_cari(int64_t id) {
+    if (id < 1 || id > jrg_ptr_n) return 0;
+    JrgPtrHal *h = jrg_ptr_hal[(id - 1) / JRG_PTR_HAL];
+    return h ? h->sel[(id - 1) % JRG_PTR_HAL] : 0;
+}
+
+// `h` dari `jrg_pesan_selesai` atas `salin`: 1 = tak bisa disalin, `asli` yang dipegang.
+static void jrg_ptr_isi(JrgSelPtr *s, JrgAny *asli, const JrgAny *salin, int64_t h) {
+    if (s->pesan > 1) jrg_pesan_lepas(s->pesan);
+    s->pesan = h;
+    s->isi = h == 1 ? *asli : *salin;
+    if (h == 1) { jrg_any_salin(&s->isi); jrg_arena_lantai_tetap(); }
+}
+
+int64_t jrg_ptr_baru(JrgAny *asli, const JrgAny *salin, int64_t h) {
+    int64_t no = jrg_ptr_n / JRG_PTR_HAL;
+    if (jrg_ptr_n % JRG_PTR_HAL == 0) {
+        if (no == jrg_ptr_hal_kap) {
+            jrg_ptr_hal_kap = no ? no * 2 : 16;
+            jrg_ptr_hal = jrg_ptr_pesan(jrg_ptr_hal, (size_t)jrg_ptr_hal_kap * sizeof *jrg_ptr_hal);
+        }
+        jrg_ptr_hal[no] = jrg_ptr_pesan(0, sizeof(JrgPtrHal));
+        memset(jrg_ptr_hal[no], 0, sizeof(JrgPtrHal));
+    }
+    JrgSelPtr *s = jrg_ptr_pesan(0, sizeof *s);
+    memset(s, 0, sizeof *s);
+    jrg_ptr_isi(s, asli, salin, h);
+    s->hidup = 1;
+    jrg_ptr_hal[no]->sel[jrg_ptr_n % JRG_PTR_HAL] = s;
+    jrg_ptr_hal[no]->hidup++;
+    return ++jrg_ptr_n;
+}
+
+static void jrg_ptr_buang(int64_t id) {
+    int64_t no = (id - 1) / JRG_PTR_HAL;
+    JrgPtrHal *h = jrg_ptr_hal[no];
+    JrgSelPtr *s = h->sel[(id - 1) % JRG_PTR_HAL];
+    h->sel[(id - 1) % JRG_PTR_HAL] = 0;
+    if (s->pesan > 1) jrg_pesan_lepas(s->pesan);
+    free(s);
+    // Halaman terakhir masih akan diisi.
+    if (--h->hidup == 0 && jrg_ptr_n >= (no + 1) * JRG_PTR_HAL) { free(h); jrg_ptr_hal[no] = 0; }
+}
 
 // 0 siap; 1 null; 2 tidak valid (di-free); 3 sedang diperbarui `ptr::update` aktor ini. Urutannya acuan.
 int32_t jrg_ptr_buka(int64_t id) {
@@ -955,41 +1383,48 @@ int32_t jrg_ptr_buka(int64_t id) {
         jrg_ko_mulai_tunggu();
         jrg_ko_jadwal();
         if (jrg_ko_selesai_tunggu()) {
-            for (JrgKo **p = &s->antre; *p; p = &(*p)->next) if (*p == jrg_ko_kini) { *p = jrg_ko_kini->next; break; }
+            s = jrg_ptr_cari(id);
+            if (s) for (JrgKo **p = &s->antre; *p; p = &(*p)->next) if (*p == jrg_ko_kini) { *p = jrg_ko_kini->next; break; }
             jrg_ko_gagal_buntu();
         }
     }
 }
 
-void jrg_ptr_baca(int64_t id, JrgAny *keluar) {
-    *keluar = jrg_ptr_cari(id)->isi;
-    jrg_any_salin(keluar);
+// Jawabannya arena isi sel (> 1): pemanggil menyalinnya ke arena yang sedang jalan.
+int64_t jrg_ptr_baca(int64_t id, JrgAny *keluar) {
+    JrgSelPtr *s = jrg_ptr_cari(id);
+    *keluar = s->isi;
+    if (s->pesan <= 1) jrg_any_salin(keluar);
+    return s->pesan;
 }
 
 // Sel yang di-free di tengah `ptr::update` tetap ditulis, seperti acuan (selnya sudah di tangan).
-void jrg_ptr_tulis(int64_t id, JrgAny *v) {
-    JrgSelPtr *s = jrg_ptr_cari(id);
-    s->isi = *v;
-    jrg_any_salin(&s->isi);
-}
+void jrg_ptr_tulis(int64_t id, JrgAny *asli, const JrgAny *salin, int64_t h) { jrg_ptr_isi(jrg_ptr_cari(id), asli, salin, h); }
 
 void jrg_ptr_free(int64_t id) {
     JrgSelPtr *s = jrg_ptr_cari(id);
-    if (s) s->hidup = 0;
+    if (!s) return;
+    s->hidup = 0;
+    if (!s->pemilik) jrg_ptr_buang(id);
 }
 
 void jrg_ptr_pegang(int64_t id) {
     JrgSelPtr *s = jrg_ptr_cari(id);
     s->pemilik = jrg_ko_efektif();
     s->ko = jrg_ko_kini;
+    s->id = id;
+    s->next = jrg_ptr_dipegang;
+    jrg_ptr_dipegang = s;
 }
 
 static void jrg_ptr_lepas_sel(JrgSelPtr *s) {
+    for (JrgSelPtr **p = &jrg_ptr_dipegang; *p; p = &(*p)->next) if (*p == s) { *p = s->next; break; }
     JrgKo *w = s->antre;
     s->pemilik = 0;
     s->ko = 0;
     s->antre = 0;
     while (w) { JrgKo *n = w->next; jrg_ko_antre(w); w = n; }
+    if (!s->hidup) jrg_ptr_buang(s->id);   // di-free di tengah `ptr::update`
 }
 
 void jrg_ptr_lepas(int64_t id) { jrg_ptr_lepas_sel(jrg_ptr_cari(id)); }
@@ -1004,6 +1439,9 @@ int32_t jrg_ptr_langkah(int64_t id, int64_t d, JrgAny *keluar) {
         s->isi.isi.i = h;
     } else if (s->isi.tag == 3) {
         s->isi.isi.f += (double)d;
+    } else if (s->isi.tag == 13) {
+        // `f32` (payload `double` tepatnya): bulat ke `f32` dulu, dijumlah di `float` (rencana pecahan aturan A).
+        s->isi.isi.f = (double)((float)s->isi.isi.f + (float)d);
     } else {
         jrg_any_salin(keluar);
         return 4;
@@ -1014,7 +1452,9 @@ int32_t jrg_ptr_langkah(int64_t id, int64_t d, JrgAny *keluar) {
 
 // Pemegang yang mati (badan `tangkap` yang gagal di dalam fungsi `ptr::update`) melepas selnya.
 static void jrg_ptr_tinggal(JrgKo *ko) {
-    for (int64_t i = 0; i < jrg_ptr_n; i++)
-        if (jrg_ptr_sel[i]->pemilik && (jrg_ptr_sel[i]->ko == ko || jrg_ptr_sel[i]->pemilik == ko))
-            jrg_ptr_lepas_sel(jrg_ptr_sel[i]);
+    for (JrgSelPtr *s = jrg_ptr_dipegang; s;) {
+        JrgSelPtr *n = s->next;
+        if (s->ko == ko || s->pemilik == ko) jrg_ptr_lepas_sel(s);
+        s = n;
+    }
 }

@@ -201,6 +201,7 @@ fn parse_json(s: &str) -> Result<VmValue, String> {
             Json::Bool(b) => VmValue::Bool(b),
             Json::Int(n) => VmValue::Int(n),
             Json::Float(f) => VmValue::Float(f),
+            Json::Angka(t) => ke_vm(crate::json_inti::urai(&t).expect("Json::Angka berisi angka JSON sah")),
             Json::Str(t) => VmValue::str(t),
             Json::Arr(a) => VmValue::array(a.into_iter().map(ke_vm).collect()),
             Json::Obj(o) => {
@@ -257,6 +258,14 @@ fn tulis_json(v: &VmValue, out: &mut String) -> Result<(), String> {
             Some(t) => out.push_str(&t),
             None => return tolak(&format!("{}", f), crate::json_inti::JALAN_PECAHAN),
         },
+        VmValue::F32(f)       => match crate::json_inti::sandi_pecahan32(*f) {
+            Some(t) => out.push_str(&t),
+            None => return tolak(&crate::json_inti::tampil_f32(*f), crate::json_inti::JALAN_PECAHAN),
+        },
+        // `f128` (keputusan 2026-12-12): digit terpendek `f128`, NaN/tak hingga ditolak seperti `float`.
+        VmValue::F128(x) if crate::f128::is_nan(*x) || crate::f128::is_inf(*x) =>
+            return tolak(&crate::f128::tampil(*x), crate::json_inti::JALAN_PECAHAN),
+        VmValue::F128(x)      => out.push_str(&crate::f128::tampil(*x)),
         VmValue::Str(s)       => out.push_str(&json_escape(s)),
         // Rune di-serialisasi sebagai string 1-karakter, sama seperti JSON
         // tidak punya tipe karakter tersendiri.
@@ -288,6 +297,9 @@ fn tulis_json(v: &VmValue, out: &mut String) -> Result<(), String> {
         // JSON yang punya arti untuknya, dan menuliskannya sebagai
         // `"<wokwok>"` akan membuang datanya tanpa memberi tahu.
         VmValue::Nd(a) => tulis_json(&crate::wokwok::daftar::ke_daftar(a), out)?,
+        // Vektor SIMD: larik angkanya (rencana P3).
+        VmValue::Vektor(v) => { let v = v.lock().unwrap_or_else(|p| p.into_inner()).clone(); tulis_json(&VmValue::array((0..v.jenis.n as usize)
+            .map(|i| crate::vm::value::skalar_vm(v.baca(i))).collect()), out)? }
         // Fungsi dan handle tidak punya padanan JSON. Dulu keduanya jadi
         // TEKS (`"<function>"`, `"<canvas>"`) yang tampak seperti data.
         VmValue::Function(_) | VmValue::NativeFn(_) | VmValue::Ktor(_)
@@ -299,8 +311,7 @@ fn tulis_json(v: &VmValue, out: &mut String) -> Result<(), String> {
                                       `php::to_jrg`), bukan handle-nya"),
         VmValue::Canvas(_)   => return tolak("canvas",
             "simpan gambarnya (`canvas::save_png`) lalu kirim nama berkasnya"),
-        VmValue::Ptr(_)      => return tolak("ptr",
-            "kirim nilai yang ditunjuknya (`ptr::get(p)`), bukan pointernya"),
+        VmValue::Ptr(_)      => return tolak("ptr", JALAN_PTR),
         // Sel binding closure tidak pernah sampai ke sini lewat jalur
         // normal, tapi kalau sampai, yang harus di-serialisasi adalah NILAI
         // di dalam binding-nya.
@@ -324,6 +335,12 @@ fn stringify_pretty(v: &VmValue, depth: usize, indent: usize) -> Result<String, 
                 items.push(format!("{}{}", inner, stringify_pretty(x, depth + 1, indent)?));
             }
             Ok(format!("[\n{}\n{}]", items.join(",\n"), pad))
+        }
+        // Vektor SIMD: larik angka, jadi dijabarkan seperti larik (keputusan Agus 2026-12-10; LLVM menulis hal sama).
+        VmValue::Vektor(w) => {
+            let w = w.lock().unwrap_or_else(|p| p.into_inner()).clone();
+            let larik = VmValue::array((0..w.jenis.n as usize).map(|i| crate::vm::value::skalar_vm(w.baca(i))).collect());
+            stringify_pretty(&larik, depth, indent)
         }
         // Tuple ditulis seperti larik: dulu tetap rapat (`[1,2]`) di tengah keluaran berindentasi.
         VmValue::Tuple(t) => {
@@ -362,3 +379,6 @@ fn stringify_pretty(v: &VmValue, depth: usize, indent: usize) -> Result<String, 
 }
 
 fn json_escape(s: &str) -> String { crate::json_inti::sandi_teks(s) }
+
+/// Jalan keluar pointer mentah di kalimat JSON — dipakai juga backend LLVM.
+pub const JALAN_PTR: &str = "kirim nilai yang ditunjuknya (`ptr::get(p)`), bukan pointernya";

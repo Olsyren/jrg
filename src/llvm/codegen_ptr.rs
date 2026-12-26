@@ -15,7 +15,7 @@ impl Codegen {
         if !self.types.structs.contains_key(LABEL_PTR) {
             self.types.register_struct(StructLayout {
                 name: LABEL_PTR.to_string(),
-                fields: vec![("id".to_string(), JrgType::I64)],
+                fields: vec![("id".to_string(), JrgType::lebar_mesin())],
             });
         }
         JrgType::Struct(LABEL_PTR.to_string())
@@ -44,11 +44,13 @@ impl Codegen {
                     Some(a) => self.codegen_expr(a, None)?,
                     None => Val { text: "zeroinitializer".into(), ty: JrgType::Any },
                 };
+                let v = self.salin_isi_sel(v);
                 let k = self.kotak_any(&v, span)?;
                 let slot = self.spill_to_place(&k);
-                self.ensure_extern("declare i64 @jrg_ptr_baru(ptr)", "jrg_ptr_baru");
+                let (buf, h) = self.kemas_isi_sel(&slot);
+                self.ensure_extern("declare i64 @jrg_ptr_baru(ptr, ptr, i64)", "jrg_ptr_baru");
                 let id = self.fresh("ptr.");
-                self.emit(format!("{} = call i64 @jrg_ptr_baru(ptr {})", id, slot));
+                self.emit(format!("{} = call i64 @jrg_ptr_baru(ptr {}, ptr {}, i64 {})", id, slot, buf, h));
                 Ok(self.pegangan_ptr(&id))
             }
             "null" => Ok(self.pegangan_ptr("0")),
@@ -74,9 +76,8 @@ impl Codegen {
                 let r = if matches!(r.ty, JrgType::Unit | JrgType::Never) { Val::unit() } else { r };
                 let k = self.kotak_any(&r, span)?;
                 let slot = self.spill_to_place(&k);
-                self.ensure_extern("declare void @jrg_ptr_tulis(i64, ptr)", "jrg_ptr_tulis");
+                self.tulis_isi_sel(&id, &slot);
                 self.ensure_extern("declare void @jrg_ptr_lepas(i64)", "jrg_ptr_lepas");
-                self.emit(format!("call void @jrg_ptr_tulis(i64 {}, ptr {})", id, slot));
                 self.emit(format!("call void @jrg_ptr_lepas(i64 {})", id));
                 Ok(self.load_place(&slot, &JrgType::Any))
             }
@@ -85,10 +86,10 @@ impl Codegen {
                 let v = self.codegen_expr(&args[1], None)?;
                 let id = self.id_ptr(&p, &fname, span)?;
                 self.buka_ptr(&id, &fname);
+                let v = self.salin_isi_sel(v);
                 let k = self.kotak_any(&v, span)?;
                 let slot = self.spill_to_place(&k);
-                self.ensure_extern("declare void @jrg_ptr_tulis(i64, ptr)", "jrg_ptr_tulis");
-                self.emit(format!("call void @jrg_ptr_tulis(i64 {}, ptr {})", id, slot));
+                self.tulis_isi_sel(&id, &slot);
                 Ok(Val::unit())
             }
             _ => {
@@ -96,7 +97,7 @@ impl Codegen {
                 let id = self.id_ptr(&p, &fname, span)?;
                 match item {
                     "is_null" | "addr" => {
-                        if item == "addr" { return Ok(Val { text: id, ty: JrgType::I64 }); }
+                        if item == "addr" { return Ok(Val { text: id, ty: JrgType::lebar_mesin() }); }
                         let (c, b) = (self.fresh("ptr."), self.fresh("ptr."));
                         self.emit(format!("{} = icmp eq i64 {}, 0", c, id));
                         self.emit(format!("{} = zext i1 {} to i8", b, c));
@@ -117,6 +118,12 @@ impl Codegen {
         }
     }
 
+    /// Isi sel `ptr::` disalin sampai ke dalam saat MASUK: salinan runtime (`jrg_any_salin`) tidak menembus nilai buram
+    /// (struct berisi slice), jadi `b.xs[0] = 9` sesudah `ptr::new(b)` dulu ikut mengubah isi sel (AGI-20261203-09).
+    fn salin_isi_sel(&mut self, v: Val) -> Val {
+        if Self::punya_penunjuk(&v.ty) || self.isi_dalam_perlu_salin(&v.ty) { self.salin_dalam(&v) } else { v }
+    }
+
     fn pegangan_ptr(&mut self, id: &str) -> Val {
         let ty = self.tipe_ptr_sel();
         let a = self.fresh("ptr.");
@@ -126,9 +133,42 @@ impl Codegen {
 
     fn baca_ptr(&mut self, id: &str) -> Val {
         let slot = self.alloca_typed("ptrb.", &JrgType::Any);
-        self.ensure_extern("declare void @jrg_ptr_baca(i64, ptr)", "jrg_ptr_baca");
-        self.emit(format!("call void @jrg_ptr_baca(i64 {}, ptr {})", id, slot));
+        self.ensure_extern("declare i64 @jrg_ptr_baca(i64, ptr)", "jrg_ptr_baca");
+        self.pastikan_extern_pesan();
+        let (h, ada) = (self.fresh("ptrh."), self.fresh("ptrh."));
+        self.emit(format!("{} = call i64 @jrg_ptr_baca(i64 {}, ptr {})", h, id, slot));
+        self.emit(format!("{} = icmp ugt i64 {}, 1", ada, h));
+        let (ls, la) = (self.fresh_label("ptr.salin."), self.fresh_label("ptr.akhir."));
+        self.terminate(format!("br i1 {}, label %{}, label %{}", ada, ls, la));
+        self.start_block(ls);
+        self.emit(format!("call void @jrg_pesan_masuk_mulai(i64 {})", h));
+        self.evak_tempat(&slot, &JrgType::Any);
+        self.kuras_evak_kotak();
+        // 0: salinannya selesai, arena milik selnya tetap.
+        self.emit("call void @jrg_pesan_lepas(i64 0)".to_string());
+        self.terminate(format!("br label %{}", la));
+        self.start_block(la);
         self.load_place(&slot, &JrgType::Any)
+    }
+
+    /// Isi sel di `slot` disalin ke arena kecil miliknya: `(salinannya, handle)`; handle 1 = tak bisa disalin.
+    fn kemas_isi_sel(&mut self, slot: &str) -> (String, String) {
+        self.pastikan_extern_pesan();
+        let buf = self.alloca_typed("ptrs.", &JrgType::Any);
+        let v = self.load_place(slot, &JrgType::Any);
+        self.emit(format!("store %JrgAny {}, ptr {}", v.text, buf));
+        self.emit("call void @jrg_pesan_mulai()".to_string());
+        self.evak_tempat(&buf, &JrgType::Any);
+        self.kuras_evak_kotak();
+        let h = self.fresh("ptrh.");
+        self.emit(format!("{} = call i64 @jrg_pesan_selesai()", h));
+        (buf, h)
+    }
+
+    fn tulis_isi_sel(&mut self, id: &str, slot: &str) {
+        let (buf, h) = self.kemas_isi_sel(slot);
+        self.ensure_extern("declare void @jrg_ptr_tulis(i64, ptr, ptr, i64)", "jrg_ptr_tulis");
+        self.emit(format!("call void @jrg_ptr_tulis(i64 {}, ptr {}, ptr {}, i64 {})", id, slot, buf, h));
     }
 
     /// Tunggu sel lepas dari `ptr::update` aktor lain; null, di-free dan diperbarui-aktor-ini gagal dengan kalimat acuan.
@@ -164,7 +204,7 @@ impl Codegen {
         let kotak = isi.clone();
         let awal = format!("{}: ", fname);
         self.gagal_bila(&c, |cg| {
-            let n = cg.buka_any(&kotak, &JrgType::I64, Span { lo: crate::lexer::BytePos(0), hi: crate::lexer::BytePos(0), file_id: 0 }).map(|v| v.text).unwrap_or_else(|_| "0".into());
+            let n = cg.buka_any(&kotak, &JrgType::int_bawaan(), Span { lo: crate::lexer::BytePos(0), hi: crate::lexer::BytePos(0), file_id: 0 }).map(|v| v.text).unwrap_or_else(|_| "0".into());
             cg.ensure_extern("declare void @jrg_panic_luber_awal(ptr, i64, i64, i64, i32, i32, i32) cold noreturn",
                 "jrg_panic_luber_awal");
             let a = cg.intern_string(&awal);

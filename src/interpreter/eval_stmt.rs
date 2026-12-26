@@ -53,9 +53,12 @@ impl Interpreter {
             Stmt::Var(s)        => self.exec_var(s, env),
             Stmt::Const(cd)     => {
                 let v = self.eval_expr(&cd.value, env)?;
+                let v = if cd.ty.is_some() { crate::interpreter::konversi::sempit_bila(&cd.value, v, cd.ty.as_ref()).map_err(|m| { let mut g = RuntimeError::new(m); g.span = Some(cd.value.span()); Signal::RuntimeError(g) })? } else { v };
                 env.define(&cd.name, v);
                 Ok(Value::Unit)
             }
+            // N2 rencana pecahan: penugasan yang ditandai pengurai lewat jalur dingin sendiri.
+            Stmt::Assign(s) if crate::interpreter::konversi::ada_tugas_f32() => self.exec_assign_dgn_f32(s, env),
             Stmt::Assign(s)     => self.exec_assign(s, env),
             Stmt::ShortDecl(s)  => self.exec_short_decl(s, env),
             Stmt::If(s)         => self.exec_if(s, env),
@@ -102,13 +105,18 @@ impl Interpreter {
 
     pub(crate) fn exec_let(&mut self, s: &LetStmt, env: &mut Env) -> EvalResult {
         let v = self.eval_expr(&s.init, env)?;
+        // N1 (rencana pecahan): penjaga murah DI SINI — `let` tanpa anotasi tidak memindah nilainya ke mana pun.
+        let v = if s.ty.is_some() { crate::interpreter::konversi::sempit_bila(&s.init, v, s.ty.as_ref()).map_err(|m| { let mut g = RuntimeError::new(m); g.span = Some(s.init.span()); Signal::RuntimeError(g) })? } else { v };
         self.ikat_let(s, v, env)
     }
 
     /// `let r = arr::pop(a)` yang `a`-nya ditimpa pernyataan berikutnya (`capture::pindah_sebelum_ditimpa`).
     pub(crate) fn exec_let_pindah(&mut self, s: &LetStmt, a: &str, env: &mut Env) -> EvalResult {
         match self.pop_milik(a, &s.init, env)? {
-            Some(v) => self.ikat_let(s, v, env),
+            Some(v) => {
+                let v = if s.ty.is_some() { crate::interpreter::konversi::sempit_bila(&s.init, v, s.ty.as_ref()).map_err(|m| { let mut g = RuntimeError::new(m); g.span = Some(s.init.span()); Signal::RuntimeError(g) })? } else { v };
+                self.ikat_let(s, v, env)
+            }
             None => self.exec_let(s, env),
         }
     }
@@ -158,6 +166,10 @@ impl Interpreter {
                 else if let Some(e) = nol() { self.eval_expr(&e, env)? }
                 else if let Some(t) = &s.ty { crate::interpreter::nilai_belum_diisi(&crate::parser::nama_tipe(t)) }
                 else { Value::Nil };
+        let v = match (&s.init, &s.ty) {
+            (Some(init), Some(_)) => crate::interpreter::konversi::sempit_bila(init, v, s.ty.as_ref()).map_err(|m| { let mut g = RuntimeError::new(m); g.span = Some(init.span()); Signal::RuntimeError(g) })?,
+            _ => v,
+        };
         env.define(&s.name, v);
         Ok(Value::Unit)
     }
@@ -414,6 +426,7 @@ impl Interpreter {
     pub(crate) fn nilai_konsumsi(&mut self, name: &str, ekspr: &Expr, env: &mut Env) -> Result<Option<Value>, Signal> {
         if let Some(v) = self.pop_milik(name, ekspr, env)? { return Ok(Some(v)); }
         if let Expr::Call { .. } = ekspr { return self.coba_konsumsi_argumen(name, ekspr, env); }
+        if let Some(v) = self.coba_konsumsi_store(name, ekspr, env)? { return Ok(Some(v)); }
         let mut rantai: Vec<&Expr> = Vec::new();
         let mut kini = ekspr;
         loop {
@@ -480,6 +493,26 @@ impl Interpreter {
             self.assign_target(tgt, AssignOp::Eq, v, env)?;
         }
         Ok(Value::Unit)
+    }
+
+    /// `xs = v.store(xs, i)` (P3-muat): `xs` DIPINDAHKAN ke method, jadi larik milik tunggal ditulis di tempat.
+    /// Penerima dan argumen lain tidak boleh menyebut `xs`; penerima dihitung lebih dulu, seperti pemanggilan biasa.
+    fn coba_konsumsi_store(&mut self, name: &str, ekspr: &Expr, env: &mut Env) -> Result<Option<Value>, Signal> {
+        let Expr::Method { obj, method, args, .. } = ekspr else { return Ok(None) };
+        if method != "store" || !matches!(args.first(), Some(Expr::Ident(n, _)) if n == name) { return Ok(None); }
+        let menyebut = |e: &Expr| crate::interpreter::capture::names_mentioned(e).contains(name);
+        if menyebut(obj) || args[1..].iter().any(menyebut) || !env.lokal_polos(name) { return Ok(None); }
+        let penerima = self.eval_expr(obj, env)?;
+        let mut av = Vec::with_capacity(args.len());
+        av.push(Value::Nil);
+        for a in &args[1..] { av.push(self.eval_expr(a, env)?); }
+        let Some(nilai) = env.ambil_lokal_polos(name) else { return Ok(None) };
+        av[0] = nilai;
+        match self.eval_method(penerima, method, av) {
+            Ok(v) => Ok(Some(v)),
+            Err(Signal::RuntimeError(g)) => Err(Signal::RuntimeError(g.fill_span(ekspr.span()).isi_span_bingkai(ekspr.span()))),
+            Err(lain) => Err(lain),
+        }
     }
 
     /// `x = f(x, ..)`: argumen pertama DIPINDAHKAN ke pemanggilan — `d = dict::set(d, k, v)`
@@ -680,7 +713,7 @@ pub(crate) fn jalur_murni<'a>(e: &'a Expr, nama: &mut Vec<&'a str>) -> bool {
         Expr::Ident(n, _) => { nama.insert(0, n); true }
         Expr::Field { obj, .. } => jalur_murni(obj, nama),
         Expr::Index { obj, idx, .. } => match &**idx {
-            Expr::Literal(LitKind::Int(_) | LitKind::Str(_), _) => jalur_murni(obj, nama),
+            Expr::Literal(LitKind::Int(_, _) | LitKind::Str(_), _) => jalur_murni(obj, nama),
             Expr::Ident(n, _) => { nama.push(n); jalur_murni(obj, nama) }
             _ => false,
         },
@@ -695,7 +728,7 @@ pub(crate) fn jalur_sama(a: &Expr, b: &Expr) -> bool {
         (Expr::Field { obj: p, field: f, .. }, Expr::Field { obj: q, field: g, .. }) => f == g && jalur_sama(p, q),
         (Expr::Index { obj: p, idx: i, .. }, Expr::Index { obj: q, idx: j, .. }) => {
             let sama = match (&**i, &**j) {
-                (Expr::Literal(LitKind::Int(x), _), Expr::Literal(LitKind::Int(y), _)) => x == y,
+                (Expr::Literal(LitKind::Int(x, _), _), Expr::Literal(LitKind::Int(y, _), _)) => x == y,
                 (Expr::Literal(LitKind::Str(x), _), Expr::Literal(LitKind::Str(y), _)) => x == y,
                 (Expr::Ident(x, _), Expr::Ident(y, _)) => x == y,
                 _ => false,
@@ -720,15 +753,15 @@ pub(crate) fn pola_rentang_rune(lo: &Option<Box<Pattern>>, hi: &Option<Box<Patte
 /// Bilangan bulat lawan batas angka (bulat atau pecahan), seperti `<` atas `5` dan `9.0`.
 pub(crate) fn banding_batas(n: i128, p: &Pattern) -> Option<std::cmp::Ordering> {
     match p {
-        Pattern::Literal { lit: LitKind::Int(a), .. } => Some(n.cmp(&(*a as i128))),
-        Pattern::Literal { lit: LitKind::Float(a), .. } => crate::interpreter::banding_bulat_pecahan(n, *a),
+        Pattern::Literal { lit: LitKind::Int(a, _), .. } => Some(n.cmp(&(*a as i128))),
+        Pattern::Literal { lit: LitKind::Float(a, _), .. } => crate::interpreter::banding_bulat_pecahan(n, *a),
         _ => None,
     }
 }
 
 pub(crate) fn pattern_bound_i128(p: &Pattern) -> Option<i128> {
     match p {
-        Pattern::Literal { lit: LitKind::Int(a), .. }  => Some(*a as i128),
+        Pattern::Literal { lit: LitKind::Int(a, _), .. }  => Some(*a as i128),
         Pattern::Literal { lit: LitKind::Rune(c), .. } => Some(*c as i128),
         _ => None,
     }
@@ -739,8 +772,8 @@ pub(crate) fn pattern_bound_i128(p: &Pattern) -> Option<i128> {
 /// `0.0..1.5`). Returns `None` for any other literal kind.
 pub(crate) fn pattern_bound_f64(p: &Pattern) -> Option<f64> {
     match p {
-        Pattern::Literal { lit: LitKind::Float(a), .. } => Some(*a),
-        Pattern::Literal { lit: LitKind::Int(a), .. }    => Some(*a as i128 as f64),
+        Pattern::Literal { lit: LitKind::Float(a, _), .. } => Some(*a),
+        Pattern::Literal { lit: LitKind::Int(a, _), .. }    => Some(*a as i128 as f64),
         _ => None,
     }
 }

@@ -8,7 +8,7 @@ pub const NAMA_HOOK: &str = crate::interpreter::tampil::NAMA_HOOK;
 
 /// Builtin yang keluarannya DIBACA MANUSIA, jadi argumennya lewat hook.
 pub const BUILTIN_CETAK: &[&str] = &[
-    "wok", "wok_", "eprint", "tok",
+    "wok", "wok_", "eprint", "tok", "str",
     "fmt::wok", "fmt::wok_", "fmt::eprint", "fmt::sprint", "fmt::tok",
     // `x.to_string()`: keluarannya dibaca manusia, jadi ia lewat hook juga —
     // termasuk untuk nilai bersarang.
@@ -173,11 +173,37 @@ impl Vm {
     /// Ubah tiap argumen yang punya hook jadi string, di tempat.
     pub(crate) fn siapkan_argumen_cetak(&mut self, args: &mut [VmValue]) -> VmResult<()> {
         for a in args.iter_mut() {
-            if Self::mungkin_punya_hook(a) {
+            // Tanpa struct/enum di dalamnya tidak mungkin berkait: dibiarkan ke `Display` yang berpenjaga stack
+            // (`tampil` rekursif; `str(a)` atas larik sejuta tingkat dulu kehabisan stack).
+            if Self::mungkin_punya_hook(a) && self.memuat_kait(a) {
                 *a = VmValue::str(self.tampil(a)?);
             }
         }
         Ok(())
+    }
+
+    /// Ada nilai bertipe yang PUNYA kait `to_string` di dalam `v`? Ditelusuri TANPA rekursi, tiap tipe dicari sekali.
+    fn memuat_kait(&self, v: &VmValue) -> bool {
+        let mut sudah: std::collections::HashMap<String, bool> = std::collections::HashMap::new();
+        let mut tumpuk = vec![v.clone()];
+        while let Some(x) = tumpuk.pop() {
+            match &x {
+                VmValue::Map(m) => {
+                    if let Some(t) = m.nama_tipe() {
+                        let ada = match sudah.get(t) {
+                            Some(b) => *b,
+                            None => { let b = self.metode_pemakai(t, NAMA_HOOK).is_some(); sudah.insert(t.to_string(), b); b }
+                        };
+                        if ada { return true; }
+                    }
+                    if let Some((_, _, Some(p))) = x.bagian_enum() { tumpuk.push(p.clone()); }
+                    tumpuk.extend(m.lock().unwrap().values().cloned());
+                }
+                VmValue::Array(a) | VmValue::Tuple(a) => tumpuk.extend(a.lock().unwrap().iter().cloned()),
+                _ => {}
+            }
+        }
+        false
     }
 
     /// Ubah sebuah nilai jadi teks seperti yang dilihat pengguna.

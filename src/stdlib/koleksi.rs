@@ -67,6 +67,13 @@ fn bil_wajib(v: Option<&VmValue>, f: &str, bentuk: &str) -> Result<i128, String>
 
 /// Urutan sebuah PASANGAN nilai, atau `None` kalau keduanya tidak terbanding.
 pub fn cmp_vm(a: &VmValue, b: &VmValue) -> Option<std::cmp::Ordering> {
+    if matches!(a, VmValue::F128(_)) || matches!(b, VmValue::F128(_)) {
+        return crate::vm::value::urutan_f128(a, b).flatten();
+    }
+    if matches!(a, VmValue::F32(_)) || matches!(b, VmValue::F32(_)) {
+        use crate::vm::value::f32_ke_float as ke;
+        return cmp_vm(&ke(a), &ke(b));
+    }
     if crate::interpreter::stack_menipis() == Some(true) {
         return crate::interpreter::di_stack_lega(|| cmp_vm(a, b));
     }
@@ -225,6 +232,7 @@ fn daftar_arr(vm: &mut Vm) {
     });
     vm.def("arr::unique", |a| {
         let v = arr_ke(a.get(0), "arr::unique", 1)?;
+        if let Some(r) = crate::vm::value::himpunan_vm(v.iter(), None) { return Ok(r); }
         let mut out: Vec<VmValue> = Vec::new();
         for x in v {
             if !crate::vm::value::ada_vm_eq(out.iter(), &x)? {
@@ -273,11 +281,12 @@ fn daftar_arr(vm: &mut Vm) {
     // float dikalikan di dua akumulator, jadi `[MAX, 0.5, 4]` ditolak di sini saja.
     vm.def("arr::product", |a| {
         let v = arr_ke(a.get(0), "arr::product", 1)?;
-        if let Some(x) = v.iter().find(|x| !matches!(x, VmValue::Int(_) | VmValue::Float(_))) {
+        if let Some(x) = v.iter().find(|x| !matches!(x, VmValue::Int(_) | VmValue::Float(_) | VmValue::F32(_) | VmValue::F128(_))) {
             return Err(crate::interpreter::pesan_elemen_bukan_angka(
                 "arr::product", &x.type_name_penuh()));
         }
-        v.iter().try_fold(VmValue::Int(1), |acc, x| acc.mul(x))
+        v.iter().try_fold(VmValue::Int(1), |acc, x|
+            crate::vm::value::pecahan_aritmetika(true, &acc, x).unwrap_or_else(|| acc.mul(x)))
     });
     vm.def("arr::flatten", |a| {
         let v = arr_ke(a.get(0), "arr::flatten", 1)?;
@@ -438,6 +447,8 @@ fn daftar_arr(vm: &mut Vm) {
             fs.push(match x {
                 VmValue::Int(n) => *n as f64,
                 VmValue::Float(f) => *f,
+                VmValue::F32(f) => *f as f64,
+                VmValue::F128(_) => return Err(crate::interpreter::konversi::pesan_f128_belum("arr::median")),
                 o => return Err(crate::interpreter::pesan_elemen_bukan_angka(
                     "arr::median", &o.type_name_penuh())),
             });
@@ -463,6 +474,8 @@ fn daftar_arr(vm: &mut Vm) {
             angka.push(match x {
                 VmValue::Int(n) => *n as f64,
                 VmValue::Float(f) => *f,
+                VmValue::F32(f) => *f as f64,
+                VmValue::F128(_) => return Err(crate::interpreter::konversi::pesan_f128_belum("arr::variance")),
                 o => return Err(crate::interpreter::pesan_elemen_bukan_angka(
                     "arr::variance", &o.type_name_penuh())),
             });

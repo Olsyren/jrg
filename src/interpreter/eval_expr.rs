@@ -24,6 +24,48 @@ use crate::interpreter::builtin::{NativeFnKind, fisher_yates_shuffle};
 use crate::runtime_err;
 
 impl Interpreter {
+    /// N5: anotasi field `field` milik struct `nama` (deklarasi TERDEKAT di silsilahnya) kalau memuat `f32`.
+    pub(crate) fn tipe_field_f32(&self, silsilah: &[String], field: &str) -> Option<TypeExpr> {
+        silsilah.iter().find_map(|t| self.struct_defs.get(t)?.fields.iter().find(|f| f.name == field))
+            .map(|f| f.ty.clone())
+            .filter(crate::interpreter::konversi::memuat_f32)
+    }
+
+    /// N5: nilai yang ditulis ke field `field` struct `nama` menyempit kalau field itu dideklarasikan `f32`.
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn sempit_tulis_field(&self, nama: &str, field: &str, v: Value) -> Result<Value, Signal> {
+        match self.tipe_field_f32(&self.lineage_of(nama), field) {
+            Some(t) => crate::interpreter::konversi::sempitkan(v, &t).map_err(|m| Signal::RuntimeError(RuntimeError::new(m))),
+            None => Ok(v),
+        }
+    }
+
+    /// N5: field literal struct yang dideklarasikan `f32` menyempit — literal dari teksnya, bulat tak tepat gagal keras.
+    #[cold]
+    #[inline(never)]
+    fn sempit_field_struct(&self, silsilah: &[String], fields: &[crate::parser::FieldInit],
+                           fm: &mut HashMap<String, Value>, varian: Option<&str>) -> Result<(), Signal> {
+        use crate::interpreter::konversi as k;
+        let nama: Vec<String> = fm.keys().cloned().collect();
+        for n in nama {
+            let t = match varian {
+                Some(kunci) => crate::interpreter::konversi::tipe_field_varian_f32(kunci, &n),
+                None => self.tipe_field_f32(silsilah, &n),
+            };
+            let Some(t) = t else { continue };
+            let v = fm.remove(&n).unwrap_or(Value::Nil);
+            let fi = fields.iter().find(|fi| fi.name == n);
+            let v = match fi {
+                Some(fi) => k::sempitkan_ekspr(&fi.value, v, &t)
+                    .map_err(|m| { let mut g = RuntimeError::new(m); g.span = Some(fi.value.span()); Signal::RuntimeError(g) })?,
+                None => k::sempitkan(v, &t).map_err(|m| Signal::RuntimeError(RuntimeError::new(m)))?,
+            };
+            fm.insert(n, v);
+        }
+        Ok(())
+    }
+
     /// Evaluasi ekspresi, sekaligus menempelkan lokasi ke error yang lewat.
     pub fn eval_expr(&mut self, expr: &Expr, env: &mut Env) -> EvalResult {
         match self.eval_expr_inner(expr, env) {
@@ -154,7 +196,7 @@ impl Interpreter {
         // akar dulu; deklarasi terdekat yang menentukan. Dulu tiap default dievaluasi lebih
         // dulu lalu ditimpa — efek sampingnya jalan di sini dan tidak di dua mesin lain.
         let silsilah = self.lineage_of(&tname);
-        let mut isi_default: Vec<(String, Expr)> = Vec::new();
+        let mut isi_default: Vec<(String, Expr, crate::interpreter::env::Globals)> = Vec::new();
         for (i, t) in silsilah.iter().enumerate().rev() {
             let Some(info) = self.struct_defs.get(t) else { continue };
             for f in &info.fields {
@@ -162,14 +204,15 @@ impl Interpreter {
                 // Tempatnya di deklarasi PERTAMA (akar), isinya dari deklarasi TERDEKAT —
                 // urutan yang sama dengan `resolved_struct_fields` dan `field_rata`.
                 let punya = |a: &String| self.struct_defs.get(a)
-                    .and_then(|d| d.fields.iter().find(|g| g.name == f.name));
+                    .and_then(|d| d.fields.iter().find(|g| g.name == f.name).map(|g| (g, &d.rumah)));
                 if silsilah[i + 1..].iter().any(|a| punya(a).is_some()) { continue; }
-                let terdekat = silsilah[..i].iter().find_map(punya).unwrap_or(f);
-                if let Some(e) = &terdekat.default { isi_default.push((f.name.clone(), (**e).clone())); }
+                let (terdekat, rumah) = silsilah[..i].iter().find_map(punya).unwrap_or((f, &info.rumah));
+                if let Some(e) = &terdekat.default { isi_default.push((f.name.clone(), (**e).clone(), rumah.clone())); }
             }
         }
-        for (nama, e) in isi_default {
-            let v = self.eval_expr(&e, env)?;
+        // Nama di nilai bawaan milik berkas struct-nya: bukan lokal maupun fungsi senama di tempat literalnya ditulis.
+        for (nama, e, rumah) in isi_default {
+            let v = self.eval_expr(&e, &mut Env::with_globals(rumah))?;
             fm.insert(nama, v);
         }
         // Field wajib (tanpa default) yang tidak diisi: dulu nilainya lahir tanpa field itu.
@@ -182,6 +225,11 @@ impl Interpreter {
                 return runtime_err!("{}", crate::interpreter::galat_index::field_wajib_varian(
                     &format!("{}::{}", crate::ruang_tipe::bersih(pemilik), tname), f));
             }
+        }
+        // N5 rencana pecahan: field beranotasi `f32` menyempit (cuma kalau ada struct ber-field `f32`, `JRG_F32=1`).
+        if self.ada_struct_f32 || crate::interpreter::konversi::ada_varian_f32() {
+            let varian = self.struct_variant_owner.get(&kunci_varian).map(|o| format!("{}::{}", o, tname));
+            self.sempit_field_struct(&silsilah, fields, &mut fm, varian.as_deref())?;
         }
         let plain = Value::Struct { name: tname.clone(), fields: fm.into() };
         // If `tname` names a struct-variant of some enum (registered by
@@ -215,6 +263,13 @@ impl Interpreter {
                 None if self.contoh_modul.contains_key(name) => {
                     let contoh = self.contoh_modul.get(name).map(|s| s.as_str()).unwrap_or("nama_fungsi");
                     runtime_err!("{}", crate::interpreter::pesan_nama_modul(name, contoh))
+                }
+                // Konstruktor vektor SIMD (P3, `JRG_SIMD=1`): satu definisi di stdlib VM, lewat jembatan nilai.
+                None if crate::simd::simd_sungguhan() && crate::simd::Jenis::dari_nama(name).is_some() => {
+                    match crate::interpreter::builtin::jembatan_stdlib::cari(name) {
+                        Some(n) => Ok(Value::NativeFn(NativeFnKind::DariStdlibVm(n))),
+                        None => runtime_err!("{}", crate::interpreter::pesan_nama_tak_dikenal(name, None)),
+                    }
                 }
                 None => {
                     let sug = env.suggest_similar(name);
@@ -338,7 +393,7 @@ impl Interpreter {
                 // `-170141183460469231731687303715884105728`: literalnya sendiri tidak muat
                 // di 128 bit (parser cuma mengizinkannya di sini), jadi dibaca utuh sebagai MIN.
                 if matches!(op, UnaryOp::Neg) {
-                    if let Expr::Literal(LitKind::Int(n), _) = expr.as_ref() {
+                    if let Expr::Literal(LitKind::Int(n, _), _) = expr.as_ref() {
                         if *n == i128::MAX as u128 + 1 { return Ok(Value::Int(i128::MIN)); }
                     }
                 }
@@ -349,7 +404,7 @@ impl Interpreter {
                 self.eval_unary(op, v)
             }
 
-            Expr::Binary { op, lhs, rhs, .. } => {
+            Expr::Binary { op, lhs, rhs, lit_pecahan, .. } => {
                 // Short-circuit for && and ||
                 match op {
                     BinaryOp::And => {
@@ -366,8 +421,11 @@ impl Interpreter {
                     }
                     _ => {}
                 }
-                let lv = self.eval_expr(lhs, env)?;
-                let rv = self.eval_expr(rhs, env)?;
+                let mut lv = self.eval_expr(lhs, env)?;
+                let mut rv = self.eval_expr(rhs, env)?;
+                // Aturan L pecahan: literal yang berpasangan dengan nilai `f32` dibulatkan dari teksnya ke `f32`.
+                // `lit_pecahan` dari pengurai: operator tanpa literal pecahan tidak membayar apa pun.
+                if *lit_pecahan { crate::interpreter::konversi::aturan_l(lhs, rhs, &mut lv, &mut rv); }
                 // Operator yang didefinisikan pengguna didahulukan atas aturan bawaan, dan
                 // diterapkan DI SINI karena `op_bin` bersifat `&self` sementara memanggil …
                 if let Some(h) = self.operator_biner_pengguna(op, &lv, &rv)? {
@@ -397,6 +455,13 @@ impl Interpreter {
             }
 
             Expr::Cast { expr, ty, .. } => {
+                // `0.1 as f128`, `(1.0 / 3.0) as f128`: literal dari teksnya (aturan L), seperti LLVM.
+                if crate::interpreter::konversi::anotasi_f128(ty) {
+                    if let Some(f) = crate::f128::nilai_konstan(expr) { return Ok(Value::F128(f)); }
+                }
+                if crate::interpreter::konversi::f32_sungguhan() && crate::interpreter::konversi::anotasi_f32(ty) {
+                    if let Some(f) = crate::interpreter::konversi::konstan_f32(expr) { return Ok(Value::F32(f)); }
+                }
                 let v = self.eval_expr(expr, env)?;
                 self.eval_cast(v, ty)
             }
@@ -411,6 +476,10 @@ impl Interpreter {
                 let ov = self.eval_expr(obj, env)?;
                 let mut av = Vec::with_capacity(args.len());
                 for a in args { av.push(self.eval_expr(a, env)?); }
+                // Aturan L argumen method milik program (sama dengan fungsi dan dengan LLVM); dingin untuk yang lain.
+                if crate::interpreter::konversi::f32_sungguhan() && !args.is_empty() {
+                    self.literal_argumen_metode(&ov, method, args, &mut av);
+                }
                 self.eval_method(ov, method, av)
             }
 
@@ -435,6 +504,18 @@ impl Interpreter {
                 let fv = self.eval_expr(func, env)?;
                 let mut av = Vec::with_capacity(args.len());
                 for a in args { av.push(self.eval_expr(a, env)?); }
+                // N3 rencana pecahan: literal argumen untuk parameter `f32` dibulatkan dari TEKSNYA (sama dengan LLVM).
+                match &fv {
+                    Value::Function(f) => if let Some(b) = f.bentuk_f32.as_deref() {
+                        crate::interpreter::konversi::literal_argumen(b, args, &mut av);
+                    },
+                    Value::Closure { body, .. } if crate::interpreter::konversi::ada_closure_f32() => {
+                        if let Some(b) = crate::interpreter::konversi::bentuk_closure_f32(body) {
+                            crate::interpreter::konversi::literal_argumen(&b, args, &mut av);
+                        }
+                    }
+                    _ => {}
+                }
                 self.call_fn_dari(fv, av, Some(func))
             }
 
@@ -471,7 +552,7 @@ impl Interpreter {
             }
 
             // Closure menangkap BINDING (sel bersama), bukan salinan nilai.
-            Expr::Closure { params, body, is_move, .. } => {
+            Expr::Closure { params, body, is_move, ret, .. } => {
                 let pnames: Vec<String> = params.iter().map(|p| match &p.pattern {
                     Pattern::Ident { name, .. } => name.clone(),
                     _ => "_".to_string(),
@@ -504,6 +585,9 @@ impl Interpreter {
                     if let Some(cell) = cell {
                         captures.push((name, cell));
                     }
+                }
+                if crate::interpreter::konversi::f32_sungguhan() {
+                    crate::interpreter::konversi::daftar_closure_f32(body, params, ret.as_ref());
                 }
                 Ok(Value::Closure {
                     params: pnames.into(),
@@ -641,6 +725,9 @@ impl Interpreter {
             Value::Bool(b)  => *b,
             Value::Int(n)   => *n != 0,
             Value::Float(f) => crate::interpreter::float_truthy(*f),
+            Value::F32(f) => crate::interpreter::float_truthy(*f as f64),
+            Value::F128(f) => crate::f128::benar(*f),
+            Value::Vektor(_) => true,
             Value::Str(s)   => !s.is_empty(),
             Value::Nil      => false,
             Value::Unit     => false,
@@ -767,6 +854,9 @@ pub fn nilai_ke_i128(v: &Value) -> Result<i128, Signal> {
             "butuh bilangan bulat, dapat pecahan `{}` — kalau memang mau \
              dipotong, tulis eksplisit: `{} as int`",
             Value::Float(*f), Value::Float(*f)),
+        Value::F32(_) => runtime_err!(
+            "butuh bilangan bulat, dapat pecahan `{}` — kalau memang mau \
+             dipotong, tulis eksplisit: `{} as int`", v, v),
         // `bool` juga bukan angka (`true + 1` ditolak dua mesin); `true as int`
         // tetap sah, karena itu konversi yang DITULIS. Yang disebut TIPE-nya,
         // bukan isinya — satu definisi ini melayani `range`, `time::`, dan `arr::`.
@@ -778,6 +868,7 @@ pub fn nilai_ke_f64(v: &Value) -> Result<f64, Signal> {
     match v {
         Value::Float(f) => Ok(*f),
         Value::Int(n)   => Ok(*n as f64),
+        Value::F32(f)   => Ok(*f as f64),
         // Sama: dua puluh fungsi `math::` dulu menjawab `math::sqrt(true)`
         // dengan `1.0` di acuan dan ditolak `--vm`.
         _ => runtime_err!("butuh angka, dapat `{}`", v.type_name()),

@@ -67,6 +67,8 @@ use crate::parser::ImplDecl;
 pub struct StructDefInfo {
     pub parent: Option<String>,
     pub fields: Vec<StructField>,
+    /// Nama tingkat atas berkas yang mendeklarasikannya: nilai bawaan field dihitung di sana (#1586).
+    pub rumah: env::Globals,
 }
 
 /// Yang dibawa pulang satu modul selain nilai ekspornya: varian ber-tipe (`Warna::Rgb`)
@@ -115,6 +117,8 @@ pub struct Interpreter {
     /// Deklarasi tiap struct (field + induk pewarisan opsional), dipakai untuk:
     /// (1) mengisi field induk otomatis saat konstruksi `Expr::Struct` (lihat …
     pub struct_defs: crate::hash_cepat::PetaCepat<String, std::sync::Arc<StructDefInfo>>,
+    /// Ada struct ber-field beranotasi `f32` di bawah `JRG_F32=1` (N5): penjaga satu baca untuk literal dan tulis field.
+    pub ada_struct_f32: bool,
     /// Nama yang DIKENAL tapi bukan nilai: nama tipe (struct/enum) dan `extern
     /// static` yang belum didukung.
     pub non_value_names: HashMap<String, String>,
@@ -232,6 +236,7 @@ impl Interpreter {
             struct_variant_owner: Default::default(),
             varian_struct_field: Default::default(),
             struct_defs: Default::default(),
+            ada_struct_f32: false,
             non_value_names: HashMap::new(),
             contoh_modul: HashMap::new(),
             varian_modul: HashMap::new(),
@@ -508,9 +513,14 @@ fn galat_item(s: Signal) -> RuntimeError {
                 Item::Struct(sd) => {
                     self.non_value_names.insert(
                         sd.name.clone(), crate::interpreter::pesan_nama_struct(&sd.name));
+                    if crate::interpreter::konversi::f32_sungguhan()
+                        && sd.fields.iter().any(|f| crate::interpreter::konversi::memuat_f32(&f.ty)) {
+                        self.ada_struct_f32 = true;
+                    }
                     self.struct_defs.insert(sd.name.clone(), std::sync::Arc::new(StructDefInfo {
                         parent: sd.parent.clone(),
                         fields: sd.fields.clone(),
+                        rumah: self.env.globals.clone(),
                     }));
                     // Registri visibilitas PROSES yang sama dengan kompilator VM: pustaka yang dipanggil lewat jembatan
                     // (`json::keys`, ...) bertanya padanya field mana yang privat. Dulu cuma VM yang mengisinya.
@@ -548,6 +558,7 @@ fn galat_item(s: Signal) -> RuntimeError {
                     for impl_item in &impl_decl.items {
                         if let ImplItem::Method(fn_decl) = impl_item {
                             let func = JrgFunction {
+                                bentuk_f32: crate::interpreter::konversi::bentuk_f32(fn_decl),
                                 // Nama BERKUALIFIKASI (`Point::dist`), bukan `dist` telanjang.
                                 name: format!("{}::{}", type_name, fn_decl.name),
                                 params: fn_decl.params.iter().map(|p| match &p.pattern {
@@ -611,6 +622,7 @@ fn galat_item(s: Signal) -> RuntimeError {
                     for item in &td.items {
                         if let TraitItem::DefaultMethod(fn_decl) = item {
                             let func = JrgFunction {
+                                bentuk_f32: crate::interpreter::konversi::bentuk_f32(fn_decl),
                                 name: fn_decl.name.clone(),
                                 params: fn_decl.params.iter().map(|p| match &p.pattern {
                                     Pattern::Ident { name, .. } => name.clone(),
@@ -650,6 +662,7 @@ fn galat_item(s: Signal) -> RuntimeError {
     /// Registers one `enum` declaration's variants as real values (unit variants)
     /// or callable constructors (tuple variants), and records struct variants so …
     fn register_enum(&mut self, ed: &EnumDecl) {
+        crate::interpreter::konversi::daftar_enum_f32(ed);
         self.non_value_names.insert(
             ed.name.clone(),
             crate::interpreter::pesan_nama_enum(
@@ -737,6 +750,7 @@ fn galat_item(s: Signal) -> RuntimeError {
         group: Option<std::sync::Arc<Vec<crate::parser::FnDecl>>>,
     ) -> Value {
         Value::Function(JrgFunction {
+            bentuk_f32: crate::interpreter::konversi::bentuk_f32(fd),
             name: fd.name.clone(),
             params: fd.params.iter().map(|p| match &p.pattern {
                 Pattern::Ident { name, .. } => name.clone(),

@@ -104,6 +104,9 @@ impl Vm {
             VmValue::Float(_) if MATEMATIKA.contains(&name) => Some(format!("math::{}", name)),
             // Int cuma `abs` di acuan — `5.sqrt()` ditolak di sana.
             VmValue::Int(_) if name == "abs" => Some("math::abs".to_string()),
+            VmValue::Vektor(_) if crate::simd::METODE.contains(&name) || crate::simd::METODE_P3C.contains(&name)
+                || crate::simd::METODE_LARIK.contains(&name) =>
+                Some(format!("simd::{}", name)),
             _ => None,
         }
     }
@@ -341,6 +344,14 @@ impl Vm {
                             }
                         }
                     }
+                    // N5: field beranotasi `f32` menyempit saat ditulis.
+                    if crate::interpreter::konversi::ada_struct_f32() {
+                        if let Some(t) = crate::interpreter::konversi::tipe_field_struct_f32(tipe, name) {
+                            let v = crate::vm::value::sempitkan_vm(val, &t).map_err(|g| VmError::at(g, sp))?;
+                            m.sisip(name.to_string(), v);
+                            return Ok(());
+                        }
+                    }
                 }
                 m.sisip(name.to_string(), val);
                 Ok(())
@@ -361,6 +372,12 @@ fn pesan_map_hilang(label: &Label, g: &crate::vm::value::IsiPeta, k: &str) -> St
 
     pub(crate) fn get_index(&self, obj: &VmValue, idx: &VmValue, sp: Option<crate::lexer::Span>) -> VmResult<VmValue> {
         match (obj, idx) {
+            (VmValue::Vektor(v), VmValue::Int(i)) => {
+                let v = v.lock().unwrap_or_else(|p| p.into_inner());
+                crate::simd::indeks(v.jenis, *i).map(|k| crate::vm::value::skalar_vm(v.baca(k))).map_err(|m| VmError::at(m, sp))
+            }
+            (VmValue::Vektor(v), lain) => Err(VmError::at(crate::interpreter::galat_index::tipe_index_salah(
+                v.lock().unwrap_or_else(|p| p.into_inner()).jenis.nama(), &lain.type_name_penuh()), sp)),
             (VmValue::Array(a), VmValue::Int(i)) => {
                 let v = a.lock().unwrap();
                 let i = norm_idx(*i, v.len(), "array", "elemen", sp)?;
@@ -495,6 +512,15 @@ fn pesan_map_hilang(label: &Label, g: &crate::vm::value::IsiPeta, k: &str) -> St
 
     pub(crate) fn set_index(&self, obj: &VmValue, idx: &VmValue, val: VmValue, sp: Option<crate::lexer::Span>) -> VmResult<()> {
         match (obj, idx) {
+            // Tulis lajur vektor SIMD (P3): aturan lajur di `simd::Lajur::tulis`, satu definisi dengan interpreter.
+            (VmValue::Vektor(v), VmValue::Int(i)) => {
+                let mut v = v.lock().unwrap_or_else(|p| p.into_inner());
+                let k = crate::simd::indeks(v.jenis, *i).map_err(|m| VmError::at(m, sp))?;
+                let s = crate::stdlib::simd::skalar(&val).map_err(|m| VmError::at(m, sp))?;
+                v.tulis(k, s).map_err(|m| VmError::at(m, sp))
+            }
+            (VmValue::Vektor(v), lain) => Err(VmError::at(crate::interpreter::galat_index::tipe_index_salah(
+                v.lock().unwrap_or_else(|p| p.into_inner()).jenis.nama(), &lain.type_name_penuh()), sp)),
             (VmValue::Array(a), VmValue::Int(i)) => {
                 let mut v = a.lock().unwrap();
                 let i = norm_idx(*i, v.len(), "array", "elemen", sp)?;

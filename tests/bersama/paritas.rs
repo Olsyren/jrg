@@ -2,6 +2,61 @@
 // dibaca `backend_parity.rs` dan `llvm_parity.rs` lewat `include!`, jadi satu tabel dua tes.
 
 const PARITAS: &[(&str, &str)] = &[
+    // Temuan Bayu 2026-12-14: `str(x)` lewat kait `to_string` seperti tiap jalur tampil (dulu `Display` polos di acuan).
+    ("str memakai kait to_string, juga bersarang", "package main\nstruct T { pub n: int }\nimpl T {\n pub fn to_string(self) -> string { return \"T\" + str(self.n) }\n}\npub fn main() {\n let t = T { n: 1 }\n wok(t, str(t), fmt::sprint(t), \"x\" + t, [t], str([t, t]), len(str(t)))\n}\n"),
+    // Temuan Bayu 2026-12-14: modus seri dijawab nilai terkecil, apa pun urutan datanya.
+    ("dok::stat_mode seri tidak bergantung urutan", "package main\npub fn main() {\n wok(dok::stat_mode([1, 2, 2, 3, 3]), dok::stat_mode([3, 3, 2, 2]), dok::stat_mode([5, 1, 5, 1, 9]))\n}\n"),
+    // AGI-20261203-16: sub-pola literal atas field privat di modul pemiliknya — `--vm`/`--jit` dulu menolaknya sendirian.
+    ("pola: sub-pola literal atas field privat di modul pemiliknya", "package main\nstruct Brankas {\n pub label: string,\n pin: int,\n}\nimpl Brankas {\n fn buat() -> Brankas { return Brankas { label: \"utama\", pin: 1337 } }\n}\npub fn main() {\n let b = Brankas::buat()\n wok(match b { Brankas { pin: 1337 } => \"cocok\", _ => \"tidak\" })\n wok(match b { Brankas { pin: 7 } => \"cocok\", _ => \"tidak\" })\n}\n"),
+    // AGI-20261203-16, sisi positif: pola atas field privat di method tipenya (dan turunannya), field `pub` dari luar.
+    ("pola: field privat dari method sendiri dan turunan", r#"package main
+struct Brankas {
+    pub label: string,
+    pin: int,
+}
+impl Brankas {
+    fn buat() -> Brankas { return Brankas { label: "utama", pin: 1337 } }
+    fn cocok(self, n: int) -> bool {
+        let Brankas { pin: p } = self
+        match self {
+            Brankas { pin: 1337 } => p == n,
+            _ => false,
+        }
+    }
+}
+struct Anak: Brankas { warna: string }
+impl Anak {
+    fn intip(self) -> int { let Anak { pin: q, .. } = self
+        return q }
+}
+pub fn main() {
+    let b = Brankas::buat()
+    let Brankas { label: l, .. } = b
+    let m = match b { Brankas { label: "utama" } => "pub-ok", _ => "?" }
+    wok(l, m, b.cocok(1337))
+    wok(Anak::intip(Anak { label: "a", pin: 7, warna: "merah" }))
+}
+"#),
+    // Bulat yang tak terwakili `f128` dibandingkan TEPAT (diukur Yoga 2026-12-13: dulu dibulatkan, `n == m` benar).
+    ("bulat raksasa lawan f128 dibandingkan tepat", r#"pub fn main() {
+    let n: i128 = 100000000000000000000000000000000001
+    let m: f128 = 100000000000000000000000000000000000.0
+    wok(n > m, n == m, n != m, m < n, m == n, n < (0.1 as f128))
+    wok(arr::sort([n, m]), arr::max([m, n]), [n].contains(m))
+    let zs: []f128 = [0.1, 0.2, 0.7]
+    wok(arr::sum(zs), arr::product(zs), arr::sum([1, zs[0]]), zs.sum())
+}"#),
+    ("arr::sum dan statistik atas f32", r#"pub fn main() {
+    let ys: []f32 = [0.1, 0.2, 0.7]
+    wok(arr::sum(ys), arr::product(ys), ys.sum(), arr::sum([0.5, ys[0]]))
+    wok(arr::mean(ys), arr::median(ys), arr::std_dev(ys), arr::variance(ys))
+}"#),
+    // P4.5 (2026-12-12): `f128` sungguhan, dulu ditolak parser (P0) — kedua program ini pindah dari tabel penolakan.
+    ("f128 di anotasi dihitung 128 bit", "package main\npub fn main() { let c: f128 = 1.0 / 3.0\n wok(c) }"),
+    ("f128 sebagai sasaran as dan parameter", "package main\nfn f(x: f128) { wok(x * 3) }\npub fn main() { wok(2 as f128)\n f(0.1) }"),
+    // AGI-20261215-06: `let .. else` dulu membuang pengikat berhuruf kapital dan pola `|`, lalu membaca nama luar.
+    ("let-else: pengikat kapital, alternatif, varian unit yang menguji",
+     "package main\nenum E { A(int), B(int), K }\nfn f(o) { let Some(X) = o else { return -1 }\n return X }\nfn g(e) { let x = 99\n let E::A(x) | E::B(x) = e else { return -1 }\n return x }\nfn h(o) { let Some(K) = o else { return \"bukan K\" }\n return \"K\" }\npub fn main() { let X = 99\n wok(f(Some(42)), X, f(None), g(E::B(7)), g(E::K), h(Some(E::K)), h(Some(E::A(1))))\n let (b, K) = (2, E::K)\n wok(b) }"),
     // AGI-20261119-04 (#1079): enam anomali sintaks lexer/parser.
     ("sintaks: closure fn bertipe kembalian, & bitwise rapat, blok berlabel, else-if-let, let-else mut",
      "package main\npub fn main() {\n let f = fn(x: int) -> int { return x * 2 }\n let mutex = 6\n let mu = 3\n let a = 5\n wok(f(4), a&mutex, a&mu)\n let x = { 'luar: loop { break 'luar }; 99 }\n let o = Some(2)\n if false { wok(0) } else if let Some(v) = o { wok(x, v) } else { wok(0) }\n let (mut p, q) = (1, 2) else { return }\n p = p + 10\n wok(p, q)\n}"),
@@ -3380,4 +3435,49 @@ pub fn main() {
     wok(match a { 9007199254740992.0 => "cocok", _ => "tidak" })
 }
 "#),
+    // #1585: indeks sasaran dihitung sebelum wadahnya dipinjam — `--vm` dulu menulis ke wadah LAMA kalau indeksnya menggantinya.
+    ("sasaran: indeks yang mengganti wadahnya", "package main\nvar A = [1, 2, 3]\nvar D = {\"a\": {\"x\": 1}}\nfn f() -> int { A = [7, 8, 9]\n return 0 }\nfn k() -> string { D[\"a\"] = {\"x\": 5}\n return \"x\" }\npub fn main() { A[f()] = 42\n wok(A)\n A = [1, 2, 3]\n A[f()] += 10\n wok(A)\n D[\"a\"][k()] += 1\n wok(D)\n var xs = [[1], [2]]\n let ganti = || { xs = [[5], [6]]\n  0 }\n xs[ganti()][0] = 9\n wok(xs)\n xs = [[1], [2]]\n xs[0][ganti()] += 100\n wok(xs) }"),
+    ("sasaran: indeks bertingkat yang mengganti wadahnya", r#"package main
+struct P { pub isi: []int, pub d: dict }
+var A = [[1], [2]]
+var D = {"a": {"x": 1}}
+var Q = P { isi: [1, 2], d: {"x": 1} }
+fn f() -> int { A = [[5], [6]]
+ return 0 }
+fn k() -> string { D["a"] = {"x": 5}
+ return "x" }
+fn g() -> int { Q = P { isi: [7, 8], d: {"x": 5} }
+ return 0 }
+fn h() -> string { Q = P { isi: [7, 8], d: {"x": 5} }
+ return "x" }
+pub fn main() {
+ A[0][f()] = 9
+ wok("1", A)
+ A = [[1], [2]]
+ A[0][f()] += 100
+ wok("2", A)
+ A = [[1], [2]]
+ A[f()][0] += 100
+ wok("3", A)
+ D["a"][k()] = 9
+ wok("4", D)
+ D["a"] = {"x": 1}
+ D["a"][k()] += 1
+ wok("5", D)
+ Q.isi[g()] = 9
+ wok("6", Q)
+ Q = P { isi: [1, 2], d: {"x": 1} }
+ Q.isi[g()] += 9
+ wok("7", Q)
+ Q = P { isi: [1, 2], d: {"x": 1} }
+ Q.d[h()] += 9
+ wok("8", Q)
+ var z = 0
+ A = [[1], [2]]
+ A[0][f()], z = 3, 4
+ wok("9", A, z)
+}"#),
+    ("sasaran: indeks berefek dihitung sekali, kiri ke kanan", "package main\nvar URUT = \"\"\nfn i(n: int) -> int { URUT = URUT + str(n)\n return n }\npub fn main() { var m = [[1, 2], [3, 4]]\n m[i(1)][i(0)] = i(9)\n m[i(0)][i(1)] += i(5)\n wok(m, URUT) }"),
+    // #1586: nama di nilai bawaan field milik berkas struct-nya, bukan lokal di tempat literalnya ditulis.
+    ("bawaan field: lokal pemanggil tidak terlihat", "package main\nconst N = 1\nfn dasar() -> int { return N + 10 }\nstruct K { pub a: int = N, pub b: int = dasar(), pub c: [2]int = [N, dasar()] }\nstruct L : K { pub d: int = N * 3 }\nfn buat(N: int) -> K { return K { b: N } }\npub fn main() { let N = 5\n let k = K { }\n wok(k.a, k.b, k.c)\n wok(buat(7).a, buat(7).b)\n let l = L { a: N }\n wok(l.a, l.d)\n let f = || K { a: 2, ...k }\n wok(f().a, f().b, N) }"),
 ];
